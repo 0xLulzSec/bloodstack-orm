@@ -1,11 +1,11 @@
 namespace bloodstack_orm
 
 fn sql_of(r: Result<Query, str>) -> str {
-    match r { .Ok(q) => q.sql.clone(), .Err(m) => "ERR:${m}" }
+    match r { .Ok(q) => q.sql(), .Err(m) => "ERR:${m}" }
 }
 
 fn params_of(r: Result<Query, str>) -> Vec<Value> {
-    match r { .Ok(q) => q.params.clone(), .Err(_) => Vec.new<Value>() }
+    match r { .Ok(q) => q.params(), .Err(_) => Vec.new<Value>() }
 }
 
 fn users_model() -> Model {
@@ -45,7 +45,9 @@ test "injection identifier rejected" {
     assert !valid_identifier("a b")
     assert !valid_identifier("9lives")
     assert valid_identifier("user_2")
-    assert valid_identifier("users.id")
+    assert !valid_identifier("users.id")
+    assert valid_column_ref("users.id")
+    assert valid_column_ref("users.*")
 }
 
 test "injection operator and direction rejected" {
@@ -179,13 +181,13 @@ test "delete requires where unless opted in" {
 }
 
 test "query validation and bind plan" {
-    let bad = Query.new("SELECT * FROM \"users\" WHERE \"id\" = ?", Vec.new<Value>())
+    let bad = query_make("SELECT * FROM \"users\" WHERE \"id\" = ?", Vec.new<Value>())
     assert bad.validate() is .Err(_)
     let ps = Vec.new<Value>()
     ps.push(text("Ana"))
     ps.push(int(7))
     ps.push(sql_null())
-    let q = Query.new("SELECT ?, ?, ?", ps)
+    let q = query_make("SELECT ?, ?, ?", ps)
     assert q.validate() is .Ok(_)
     let plan = q.bind_plan()
     assert plan[0] == "1:TEXT"
@@ -269,13 +271,13 @@ test "connection recording execute and query" {
 }
 
 fn params_query(r: Result<Query, str>) -> Query {
-    match r { .Ok(q) => q.clone(), .Err(_) => Query.new("", Vec.new<Value>()) }
+    match r { .Ok(q) => q.clone(), .Err(_) => query_make("SELECT 1", Vec.new<Value>()) }
 }
 
 test "connection rejects placeholder mismatch" {
     provide { Sqlite } {
     let conn = Connection.recording()
-    let bad = Query.new("DELETE FROM \"users\" WHERE \"id\" = ?", Vec.new<Value>())
+    let bad = query_make("DELETE FROM \"users\" WHERE \"id\" = ?", Vec.new<Value>())
     assert conn.execute(bad) is .Err(_)
     assert conn.history_len() == 0
     }
@@ -350,21 +352,39 @@ test "migrator apply and rollback last" {
     provide { Sqlite } {
     let create = params_query(create_table("users").column(id_column("id")).build(true))
     let drop = params_query(drop_table("users", true))
-    let m = Migrator.new().add(
-        Migration.new(1, "create_users").add_up(create).add_down(drop))
+    let migration = Migration.new(1, "create_users").add_up(create).add_down(drop)
+    let checksum = migration.checksum()
+    let m = Migrator.new().add(migration)
     let conn = Connection.recording()
-    let done = m.apply(mut conn, Vec.new<i64>())
+    // table_info probe, then the applied-rows read: both empty.
+    conn.queue_rows(Vec.new<Row>())
+    conn.queue_rows(Vec.new<Row>())
+    let done = m.apply(mut conn)
     assert done == .Ok(single_version(1))
-    // ensure table, BEGIN, create, record, COMMIT
-    assert conn.history_len() == 5
-    assert conn.history_sql(1) == .Some("BEGIN")
-    assert conn.history_sql(4) == .Some("COMMIT")
-    let applied = Vec.new<i64>()
-    applied.push(1)
-    let back = m.rollback_last(mut conn, applied)
+    // busy-timeout zero, BEGIN IMMEDIATE, restore, ensure table,
+    // table_info, applied read, create, record, COMMIT
+    assert conn.history_len() == 9
+    assert conn.history_sql(1) == .Some("BEGIN IMMEDIATE")
+    assert conn.history_sql(8) == .Some("COMMIT")
+    // Rollback reads the stored row back and verifies its checksum.
+    let cols = Vec.new<str>()
+    cols.push("version")
+    cols.push("name")
+    cols.push("checksum")
+    let vs = Vec.new<Value>()
+    vs.push(int(1))
+    vs.push(text("create_users"))
+    vs.push(text(checksum))
+    let applied_rows = Vec.new<Row>()
+    applied_rows.push(Row.new(cols, vs))
+    conn.queue_rows(Vec.new<Row>())
+    conn.queue_rows(applied_rows)
+    let back = m.rollback_last(mut conn)
     assert back == .Ok(.Some(1))
-    assert conn.history_sql(5) == .Some("BEGIN")
-    assert m.rollback_last(mut conn, Vec.new<i64>()) == .Ok(.None)
+    assert conn.history_sql(10) == .Some("BEGIN IMMEDIATE")
+    conn.queue_rows(Vec.new<Row>())
+    conn.queue_rows(Vec.new<Row>())
+    assert m.rollback_last(mut conn) == .Ok(.None)
     }
 }
 
@@ -467,7 +487,7 @@ test "model find and all through connection" {
 
 test "relations has many belongs to has one" {
     let posts = has_many("users", "posts", "user_id", "id")
-    assert sql_of(posts.query_for(int(42))) == "SELECT * FROM \"posts\" WHERE \"user_id\" = ?"
+    assert sql_of(posts.query_for(int(42))) == "SELECT * FROM \"posts\" WHERE \"user_id\" = ? LIMIT ?"
     let author = belongs_to("posts", "users", "user_id", "id")
     assert sql_of(author.query_for(int(42))) == "SELECT * FROM \"users\" WHERE \"id\" = ? LIMIT ?"
     let profile = has_one("users", "profiles", "user_id", "id")
@@ -478,7 +498,7 @@ test "relations has many belongs to has one" {
 test "relation many to many attach detach" {
     let tags = many_to_many("posts", "tags", "post_tags", "post_id", "tag_id", "id")
     let q = tags.query_for(int(5))
-    assert sql_of(q) == "SELECT \"tags\".* FROM \"tags\" INNER JOIN \"post_tags\" ON \"post_tags\".\"tag_id\" = \"tags\".\"id\" WHERE \"post_tags\".\"post_id\" = ?"
+    assert sql_of(q) == "SELECT \"tags\".* FROM \"tags\" INNER JOIN \"post_tags\" ON \"post_tags\".\"tag_id\" = \"tags\".\"id\" WHERE \"post_tags\".\"post_id\" = ? LIMIT ?"
     assert sql_of(tags.attach_query(int(5), int(9))) == "INSERT INTO \"post_tags\" (\"post_id\", \"tag_id\") VALUES (?, ?)"
     assert sql_of(tags.detach_query(int(5), int(9))) == "DELETE FROM \"post_tags\" WHERE \"post_id\" = ? AND \"tag_id\" = ?"
     let posts = has_many("users", "posts", "user_id", "id")
@@ -491,7 +511,7 @@ test "eager query and grouping" {
     keys.push(int(1))
     keys.push(int(2))
     let q = posts.eager_query(keys)
-    assert sql_of(q) == "SELECT * FROM \"posts\" WHERE \"user_id\" IN (?, ?)"
+    assert sql_of(q) == "SELECT * FROM \"posts\" WHERE \"user_id\" IN (?, ?) LIMIT ?"
     let cols = Vec.new<str>()
     cols.push("id")
     cols.push("user_id")

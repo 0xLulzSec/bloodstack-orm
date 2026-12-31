@@ -1,8 +1,8 @@
+/// SQLite ORM for Blood: query builder, model layer, schema builder, migrations, relations, and transactions, with bound parameters only.
 Package {
     name: "bloodstack_orm"
     version: "0.2.0"
-    entry: "bloodstack_orm.main"
-    caps: [.Stdio, .Fs]
+    caps: []
     ffi: Ffi {
         symbols: ["sqlite3_*", "memcpy", "strlen"]
         common: Link {
@@ -13,4 +13,5 @@ Package {
         linux: Link { libs: ["pthread", "dl", "m"] }
         macos: Link { libs: ["pthread", "dl", "m"] }
     }
+    deps: []
 }

@@ -1,0 +1,81 @@
+namespace bloodstack_orm
+
+// Demo: real SQLite database file, migration, model save + find.
+// Run with `blood run` from the package root. The database lands in
+// /tmp so the checkout stays clean; delete it to start over.
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { Sqlite } {
+        std.sys.Stdio.write_out("sqlite ${sqlite_version()}\n")?
+
+        let opened = Connection.open("/tmp/bloodstack-orm-demo.db")
+        if opened is .Err(msg) {
+            std.sys.Stdio.write_out("open failed: ${msg}\n")?
+            return
+        }
+        let conn = match opened { .Ok(c) => c, .Err(_) => Connection.recording() }
+
+        let users = Model.new("users", "id")
+            .column("name", true)
+            .column("email", true)
+            .column("age", true)
+            .with_timestamps()
+
+        let create = create_table("users")
+            .column(id_column("id").autoincrement())
+            .column(text_column("name").not_null())
+            .column(text_column("email").not_null().unique())
+            .column(int_column("age"))
+            .column(timestamp_column("created_at"))
+            .column(timestamp_column("updated_at"))
+            .build(true)
+        if create is .Err(msg) {
+            std.sys.Stdio.write_out("schema failed: ${msg}\n")?
+            conn.close()
+            return
+        }
+        let create_q = match create { .Ok(q) => q.clone(), .Err(_) => return }
+        let made = conn.execute(create_q)
+        if made is .Err(msg) {
+            std.sys.Stdio.write_out("create failed: ${msg}\n")?
+            conn.close()
+            return
+        }
+
+        // Make reruns idempotent: clear any earlier demo row.
+        let cleared = delete_from("users")
+            .where_eq("email", text("ana@example.com")).build()
+        if cleared is .Ok(q) { let _ = conn.execute(q) }
+
+        let ana = users.new_record()
+        ana.set("name", text("Ana"))
+        ana.set("email", text("ana@example.com"))
+        ana.set("age", int(31))
+        let saved = users.save_at(mut conn, mut ana, "2026-12-31T12:00:00Z")
+        if saved is .Err(msg) {
+            std.sys.Stdio.write_out("save failed: ${msg}\n")?
+            conn.close()
+            return
+        }
+        std.sys.Stdio.write_out("inserted user id=${ana.int("id") ?? 0}\n")?
+
+        let found = users.find(mut conn, int(ana.int("id") ?? 0))
+        match found {
+            .Ok(.Some(record)) =>
+                std.sys.Stdio.write_out("found ${record.text("name") ?? "?"} <${record.text("email") ?? "?"}> age ${record.int("age") ?? 0}\n")?,
+            .Ok(.None) => std.sys.Stdio.write_out("user not found\n")?,
+            .Err(msg) => std.sys.Stdio.write_out("find failed: ${msg}\n")?,
+        }
+
+        let count_q = select("users").count_query()
+        let total: Result<Option<i64>, str> = match count_q {
+            .Ok(q) => conn.query_int(q),
+            .Err(_) => .Err("count query failed to build"),
+        }
+        match total {
+            .Ok(.Some(n)) => std.sys.Stdio.write_out("users in database: ${n}\n")?,
+            _ => std.sys.Stdio.write_out("count failed\n")?,
+        }
+        conn.close()
+    }
+}

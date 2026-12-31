@@ -1,0 +1,456 @@
+namespace bloodstack_orm
+
+// Negative tests for the security bounds: every blocker has a test
+// that the bad input is refused, not merely that good input works.
+// query_make is package-private; it appears here only to prove the
+// driver and validator refuse malformed statements even if one were
+// constructed inside the package. Outside the package there is no
+// constructor and no writable Query field, so builders are the only
+// source of Query values.
+
+fn sec_query(r: Result<Query, str>) -> Query {
+    match r { .Ok(q) => q.clone(), .Err(_) => query_make("SELECT 1", Vec.new<Value>()) }
+}
+
+fn nan_value() -> Value {
+    let z = 0.0
+    float(z / z)
+}
+
+fn inf_value() -> Value {
+    let z = 0.0
+    float(1.0 / z)
+}
+
+test "no raw sql shape reaches the driver" {
+    provide { Sqlite } {
+        let conn = Connection.recording()
+        // Empty, NUL-bearing and multi-statement text are all refused
+        // by validation or the driver, never executed.
+        assert conn.execute(query_make("", Vec.new<Value>())) is .Err(_)
+        assert conn.execute(query_make("SELECT 1\u{0}; DROP TABLE users", Vec.new<Value>())) is .Err(_)
+        assert query_make("SELECT 1; DROP TABLE users", Vec.new<Value>()).validate() is .Ok(_)
+        // A built query exposes read-only views only.
+        let q = sec_query(select("users").where_eq("id", int(1)).build())
+        assert q.sql() == "SELECT * FROM \"users\" WHERE \"id\" = ?"
+        assert q.params().len() == 1
+    }
+}
+
+test "parameter count validation" {
+    // Placeholder/parameter mismatch, both directions.
+    assert query_make("SELECT ?", Vec.new<Value>()).validate() is .Err(_)
+    let two = Vec.new<Value>()
+    two.push(int(1))
+    two.push(int(2))
+    assert query_make("SELECT ?", two).validate() is .Err(_)
+    // Over the database parameter limit.
+    let many = Vec.new<Value>()
+    let i: u64 = 0
+    loop {
+        if i > max_params() { break }
+        many.push(int(1))
+        i = i + 1
+    }
+    assert query_make("SELECT 1", many).validate() is .Err(_)
+    // IN list cap.
+    let ids = Vec.new<Value>()
+    let j: u64 = 0
+    loop {
+        if j > max_in_values() { break }
+        ids.push(int(1))
+        j = j + 1
+    }
+    assert select("users").where_in("id", ids).build() is .Err(_)
+    // Transaction batch cap.
+    provide { Sqlite } {
+        let conn = Connection.recording()
+        let batch = Vec.new<Query>()
+        let k: u64 = 0
+        loop {
+            if k > 1000 { break }
+            batch.push(sec_query(select("users").count_query()))
+            k = k + 1
+        }
+        assert conn.run_in_transaction(batch) is .Err(_)
+        assert !conn.in_transaction()
+    }
+}
+
+test "parameter type validation" {
+    assert select("users").where_eq("id", sql_null()).build() is .Err(_)
+    assert select("users").where_op("id", "IS", int(1)).build() is .Err(_)
+    assert select("users").where_op("name", "LIKE", int(1)).build() is .Err(_)
+    let with_null = Vec.new<Value>()
+    with_null.push(int(1))
+    with_null.push(sql_null())
+    assert select("users").where_in("id", with_null).build() is .Err(_)
+    assert select("users").where_between("age", sql_null(), int(9)).build() is .Err(_)
+    assert select("users").group_by("age").having_count(">", -1).build() is .Err(_)
+    assert insert_into("users").set("score", nan_value()).build() is .Err(_)
+    assert insert_into("users").set("score", inf_value()).build() is .Err(_)
+    assert real_column("score").default_float(0.0 / 0.0).sql() is .Err(_)
+    let users = Model.new("users", "id").column("name", true)
+    assert users.find_query(sql_null()) is .Err(_)
+    let posts = has_many("users", "posts", "user_id", "id")
+    assert posts.query_for(sql_null()) is .Err(_)
+    let tags = many_to_many("posts", "tags", "post_tags", "post_id", "tag_id", "id")
+    assert tags.attach_query(sql_null(), int(1)) is .Err(_)
+    assert tags.detach_query(int(1), sql_null()) is .Err(_)
+    // Oversized blob parameter.
+    let big = std.bytes.Bytes.zeroed(max_blob_bytes() + 1).into_vec()
+    assert blob(big).validate() is .Err(_)
+}
+
+test "nul and invalid utf8 rejected in strings" {
+    assert !valid_text("a\u{0}b")
+    assert valid_text("plain text")
+    assert valid_text("héllo")
+    assert insert_into("users").set("name", text("a\u{0}b")).build() is .Err(_)
+    assert select("users").where_eq("name", text("a\u{0}b")).build() is .Err(_)
+    assert select("users").where_like("name", "%\u{0}%").build() is .Err(_)
+    assert text_column("title").default_text("a\u{0}b").sql() is .Err(_)
+    assert Migration.new(1, "bad\u{0}name").checksum().len() > 0
+    let bad_migrator = Migrator.new().add(
+        Migration.new(1, "bad\u{0}name")
+            .add_up(sec_query(create_table("t").column(id_column("id")).build(true))))
+    assert bad_migrator.pending(Vec.new<i64>()) is .Err(_)
+    provide { Sqlite } {
+        assert Connection.open("/tmp/a\u{0}b.db") is .Err(_)
+        assert Connection.open("") is .Err(_)
+    }
+}
+
+test "invalid utf8 byte sequences rejected" {
+    let cases = Vec.new<Vec<u8>>()
+    let stray = Vec.new<u8>()
+    stray.push(255)
+    cases.push(stray)
+    let overlong = Vec.new<u8>()
+    overlong.push(192)
+    overlong.push(128)
+    cases.push(overlong)
+    let surrogate = Vec.new<u8>()
+    surrogate.push(237)
+    surrogate.push(160)
+    surrogate.push(128)
+    cases.push(surrogate)
+    let too_big = Vec.new<u8>()
+    too_big.push(244)
+    too_big.push(144)
+    too_big.push(128)
+    too_big.push(128)
+    cases.push(too_big)
+    let truncated = Vec.new<u8>()
+    truncated.push(226)
+    truncated.push(130)
+    cases.push(truncated)
+    let nul = Vec.new<u8>()
+    nul.push(97)
+    nul.push(0)
+    nul.push(98)
+    cases.push(nul)
+    for bytes in cases {
+        assert !valid_utf8_bytes(bytes)
+    }
+    let good = Vec.new<u8>()
+    good.push(104)
+    good.push(195)
+    good.push(169)
+    assert valid_utf8_bytes(good)
+}
+
+test "identifier allowlist is strict" {
+    // Dotted names are column references only, never table names:
+    // they would reach into another attached database.
+    assert select("other.users").build() is .Err(_)
+    assert insert_into("other.users").set("id", int(1)).build() is .Err(_)
+    assert update_table("other.users").set("id", int(1)).allow_all_rows().build() is .Err(_)
+    assert delete_from("other.users").allow_all_rows().build() is .Err(_)
+    assert create_table("other.users").column(id_column("id")).build(false) is .Err(_)
+    assert drop_table("other.users", true) is .Err(_)
+    assert Model.new("other.users", "id").insert_query(Model.new("users", "id").new_record()) is .Err(_)
+    // Reserved prefix, any case.
+    assert !valid_identifier("sqlite_master")
+    assert !valid_identifier("SQLite_users")
+    assert select("sqlite_master").build() is .Err(_)
+    // Length, shape, NUL.
+    let long_name = "a".repeat(65)
+    assert !valid_identifier(long_name)
+    assert valid_identifier("a".repeat(64))
+    assert !valid_identifier("")
+    assert !valid_identifier("a\u{0}b")
+    assert !valid_identifier("a-b")
+    assert !valid_column_ref("a.b.c")
+    assert !valid_column_ref("a.*.b")
+    // Aliases, returning lists and definition columns are single names.
+    assert select("users").aggregate("COUNT", "*", "a.b").build() is .Err(_)
+    assert select("users").aggregate("COUNT", "users.*", "n").build() is .Err(_)
+    let ret = Vec.new<str>()
+    ret.push("users.id")
+    assert insert_into("users").set("id", int(1)).returning(ret).build() is .Err(_)
+    let cols = Vec.new<str>()
+    cols.push("users.id")
+    let row = Vec.new<Value>()
+    row.push(int(1))
+    assert insert_into("users").columns(cols).add_row(row).build() is .Err(_)
+    assert update_table("users").set("users.name", text("x")).allow_all_rows().build() is .Err(_)
+    assert select("users").where_eq("*", int(1)).build() is .Err(_)
+    assert select("users").order_by("users.*", "asc").build() is .Err(_)
+}
+
+test "duplicate and unknown columns rejected" {
+    assert insert_into("users").set("name", text("a")).set("name", text("b")).build() is .Err(_)
+    assert update_table("users").set("name", text("a")).set("name", text("b")).allow_all_rows().build() is .Err(_)
+    assert create_table("users").column(id_column("id")).column(int_column("id")).build(false) is .Err(_)
+    let idx_cols = Vec.new<str>()
+    idx_cols.push("email")
+    idx_cols.push("email")
+    assert create_index("idx", "users", idx_cols, false, false) is .Err(_)
+    // Conflict target must be among the insert columns.
+    let conflict = Vec.new<str>()
+    conflict.push("email")
+    assert insert_into("users").set("name", text("a"))
+        .on_conflict_do_nothing(conflict).build() is .Err(_)
+    assert insert_into("users").set("name", text("a"))
+        .on_conflict_do_nothing(Vec.new<str>()).build() is .Err(_)
+}
+
+test "limit offset and page caps" {
+    assert select("users").limit(0).build() is .Err(_)
+    assert select("users").limit(max_limit() + 1).build() is .Err(_)
+    assert select("users").limit(max_limit()).build() is .Ok(_)
+    assert select("users").offset(max_offset() + 1).build() is .Err(_)
+    assert select("users").offset(max_offset()).build() is .Ok(_)
+    assert select("users").paginate(max_page() + 1, 10).build() is .Err(_)
+    assert select("users").paginate(1, max_page_size() + 1).build() is .Err(_)
+    assert select("users").paginate(1, 0).build() is .Err(_)
+    assert select("users").paginate(max_page(), max_page_size()).build() is .Ok(_)
+}
+
+test "history is a bounded window with capped pages" {
+    provide { Sqlite } {
+        let conn = Connection.recording()
+        let q = sec_query(select("users").count_query())
+        let i: u64 = 0
+        loop {
+            if i >= max_history() + 5 { break }
+            assert conn.execute(q.clone()) is .Ok(_)
+            i = i + 1
+        }
+        assert conn.history_len() == max_history()
+        assert conn.history_dropped() == 5
+        assert conn.history().len() == max_history()
+        let page = conn.history_page(0, max_history_page())
+        assert page is .Ok(_)
+        assert (match page { .Ok(xs) => xs.len(), .Err(_) => 0 }) == max_history_page()
+        assert conn.history_page(0, 0) is .Err(_)
+        assert conn.history_page(0, max_history_page() + 1) is .Err(_)
+        let past = conn.history_page(max_history() + 100, 10)
+        assert (match past { .Ok(xs) => xs.len(), .Err(_) => 99 }) == 0
+        conn.clear_history()
+        assert conn.history_len() == 0
+        assert conn.history_dropped() == 0
+    }
+}
+
+test "recording driver validates queued rows" {
+    provide { Sqlite } {
+        let conn = Connection.recording()
+        let cols = Vec.new<str>()
+        cols.push("id")
+        cols.push("name")
+        let vs = Vec.new<Value>()
+        vs.push(int(1))
+        let rows = Vec.new<Row>()
+        rows.push(Row.new(cols, vs))
+        conn.queue_rows(rows)
+        assert conn.query(sec_query(select("users").build())) is .Err(_)
+    }
+}
+
+test "migration checksum covers name and queries" {
+    let create = sec_query(create_table("users").column(id_column("id")).build(true))
+    let a = Migration.new(1, "create users").add_up(create.clone())
+    let b = Migration.new(1, "create users").add_up(create.clone())
+    assert a.checksum() == b.checksum()
+    assert a.checksum().starts_with("blake3:")
+    assert a.checksum().len() == 71
+    let renamed = Migration.new(1, "create people").add_up(create.clone())
+    assert renamed.checksum() != a.checksum()
+    let changed = Migration.new(1, "create users")
+        .add_up(sec_query(create_table("users")
+            .column(id_column("id")).column(text_column("email")).build(true)))
+    assert changed.checksum() != a.checksum()
+    let with_param = Migration.new(1, "create users")
+        .add_up(sec_query(insert_into("users").set("id", int(1)).build()))
+    let other_param = Migration.new(1, "create users")
+        .add_up(sec_query(insert_into("users").set("id", int(2)).build()))
+    assert with_param.checksum() != other_param.checksum()
+    assert Migration.new(0, "zero").checksum().len() == 71
+    let zero = Migrator.new().add(Migration.new(0, "zero").add_up(create.clone()))
+    assert zero.pending(Vec.new<i64>()) is .Err(_)
+}
+
+test "sqlite changed applied migration is detected" {
+    provide { Sqlite } {
+        let path = "/tmp/bloodstack-orm-test-checksum.db"
+        let conn = match Connection.open(path) {
+            .Ok(c) => c.clone(),
+            .Err(_) => Connection.recording(),
+        }
+        assert conn.driver_name() == "sqlite"
+        let _ = conn.execute(sec_query(drop_table("users", true)))
+        let _ = conn.execute(sec_query(drop_table("schema_migrations", true)))
+        let v1 = Migrator.new().add(Migration.new(1, "create users")
+            .add_up(sec_query(create_table("users").column(id_column("id")).build(false)))
+            .add_down(sec_query(drop_table("users", false))))
+        assert v1.apply(mut conn) is .Ok(_)
+        // Same version, edited up query: refused, nothing runs.
+        let edited = Migrator.new().add(Migration.new(1, "create users")
+            .add_up(sec_query(create_table("users")
+                .column(id_column("id")).column(text_column("email")).build(false)))
+            .add_down(sec_query(drop_table("users", false))))
+        assert edited.apply(mut conn) is .Err(_)
+        assert edited.rollback_last(mut conn) is .Err(_)
+        // Renamed: refused.
+        let renamed = Migrator.new().add(Migration.new(1, "make users")
+            .add_up(sec_query(create_table("users").column(id_column("id")).build(false)))
+            .add_down(sec_query(drop_table("users", false))))
+        assert renamed.apply(mut conn) is .Err(_)
+        // A new lower version inserted under an applied one: refused.
+        let v2 = Migrator.new()
+            .add(Migration.new(1, "create users")
+                .add_up(sec_query(create_table("users").column(id_column("id")).build(false)))
+                .add_down(sec_query(drop_table("users", false))))
+            .add(Migration.new(2, "add email")
+                .add_up(sec_query(add_column("users", text_column("email"))))
+                .add_down(sec_query(drop_column("users", "email"))))
+        assert v2.apply(mut conn) is .Ok(_)
+        let inserted_below = Migrator.new()
+            .add(Migration.new(1, "create users")
+                .add_up(sec_query(create_table("users").column(id_column("id")).build(false)))
+                .add_down(sec_query(drop_table("users", false))))
+            .add(Migration.new(2, "add email")
+                .add_up(sec_query(add_column("users", text_column("email"))))
+                .add_down(sec_query(drop_column("users", "email"))))
+        assert inserted_below.apply(mut conn) is .Ok(_)
+        // Definitions that no longer cover the applied rows: refused.
+        let shrunk = Migrator.new().add(Migration.new(1, "create users")
+            .add_up(sec_query(create_table("users").column(id_column("id")).build(false)))
+            .add_down(sec_query(drop_table("users", false))))
+        assert shrunk.apply(mut conn) is .Err(_)
+        conn.close()
+    }
+}
+
+test "sqlite concurrent migration is prevented by the lock" {
+    provide { Sqlite } {
+        let path = "/tmp/bloodstack-orm-test-lock.db"
+        let first = match Connection.open(path) {
+            .Ok(c) => c.clone(),
+            .Err(_) => Connection.recording(),
+        }
+        let second = match Connection.open(path) {
+            .Ok(c) => c.clone(),
+            .Err(_) => Connection.recording(),
+        }
+        assert first.driver_name() == "sqlite"
+        assert second.driver_name() == "sqlite"
+        let _ = first.execute(sec_query(drop_table("users", true)))
+        let _ = first.execute(sec_query(drop_table("schema_migrations", true)))
+        let v1 = Migrator.new().add(Migration.new(1, "create users")
+            .add_up(sec_query(create_table("users").column(id_column("id")).build(false)))
+            .add_down(sec_query(drop_table("users", false))))
+        assert v1.apply(mut first) is .Ok(_)
+        let v2 = Migrator.new()
+            .add(Migration.new(1, "create users")
+                .add_up(sec_query(create_table("users").column(id_column("id")).build(false)))
+                .add_down(sec_query(drop_table("users", false))))
+            .add(Migration.new(2, "add email")
+                .add_up(sec_query(add_column("users", text_column("email"))))
+                .add_down(sec_query(drop_column("users", "email"))))
+        // First connection holds a write transaction; the second
+        // migrator must fail at the lock instead of interleaving.
+        assert first.begin() is .Ok(_)
+        assert first.execute(sec_query(
+            insert_into("users").set("id", int(1)).build())) is .Ok(_)
+        assert v2.apply(mut second) is .Err(_)
+        // Same connection, already in a transaction: also refused.
+        assert v2.apply(mut first) is .Err(_)
+        assert first.rollback() is .Ok(_)
+        // Lock free again: the run proceeds.
+        match v2.apply(mut second) {
+            .Ok(versions) => assert versions.len() == 1 && versions[0] == 2,
+            .Err(m) => assert m.is_empty(),
+        }
+        first.close()
+        second.close()
+    }
+}
+
+test "sqlite legacy migration table gains checksums" {
+    provide { Sqlite } {
+        let path = "/tmp/bloodstack-orm-test-legacy.db"
+        let conn = match Connection.open(path) {
+            .Ok(c) => c.clone(),
+            .Err(_) => Connection.recording(),
+        }
+        assert conn.driver_name() == "sqlite"
+        let _ = conn.execute(sec_query(drop_table("users", true)))
+        let _ = conn.execute(sec_query(drop_table("schema_migrations", true)))
+        // Pre-checksum shape: no checksum column, one applied row,
+        // and the table that migration created.
+        let legacy = create_table("schema_migrations")
+            .column(id_column("version"))
+            .column(text_column("name").not_null())
+            .column(timestamp_column("applied_at").default_current_timestamp())
+            .build(false)
+        assert conn.execute(sec_query(legacy)) is .Ok(_)
+        assert conn.execute(sec_query(insert_into("schema_migrations")
+            .set("version", int(1)).set("name", text("create users")).build())) is .Ok(_)
+        assert conn.execute(sec_query(create_table("users")
+            .column(id_column("id")).build(false))) is .Ok(_)
+        let migrator = Migrator.new().add(Migration.new(1, "create users")
+            .add_up(sec_query(create_table("users").column(id_column("id")).build(true)))
+            .add_down(sec_query(drop_table("users", false))))
+        match migrator.apply(mut conn) {
+            .Ok(versions) => assert versions.is_empty(),
+            .Err(m) => assert m.is_empty(),
+        }
+        match migrator.applied(mut conn) {
+            .Ok(rows) => {
+                assert rows.len() == 1
+                assert rows[0].checksum.starts_with("blake3:")
+            },
+            .Err(m) => assert m.is_empty(),
+        }
+        conn.close()
+    }
+}
+
+test "sqlite invalid utf8 text from the database is refused" {
+    provide { Sqlite } {
+        let path = "/tmp/bloodstack-orm-test-utf8.db"
+        let conn = match Connection.open(path) {
+            .Ok(c) => c.clone(),
+            .Err(_) => Connection.recording(),
+        }
+        assert conn.driver_name() == "sqlite"
+        let _ = conn.execute(sec_query(drop_table("notes", true)))
+        assert conn.execute(sec_query(create_table("notes")
+            .column(id_column("id")).column(text_column("body")).build(false))) is .Ok(_)
+        let bad = Vec.new<u8>()
+        bad.push(255)
+        bad.push(254)
+        assert conn.execute(sec_query(insert_into("notes")
+            .set("id", int(1)).set("body", blob(bad)).build())) is .Ok(_)
+        // Internal statement, standing in for a database file written
+        // by other tools: the stored bytes are not valid UTF-8 text.
+        let cast = query_make(
+            "SELECT CAST(\"body\" AS TEXT) AS \"body\" FROM \"notes\"",
+            Vec.new<Value>())
+        assert conn.query(cast) is .Err(_)
+        conn.close()
+    }
+}

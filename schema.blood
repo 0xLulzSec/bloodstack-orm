@@ -12,20 +12,20 @@ namespace bloodstack_orm
 // ---------- columns ----------
 
 pub struct Column {
-    name: str
-    kind: str
-    primary_key_flag: bool
-    autoincrement_flag: bool
-    not_null_flag: bool
-    unique_flag: bool
-    default_sql: str
-    reference_table: str
-    reference_column: str
-    on_delete_action: str
-    error: str
+    priv name: str
+    priv kind: str
+    priv primary_key_flag: bool
+    priv autoincrement_flag: bool
+    priv not_null_flag: bool
+    priv unique_flag: bool
+    priv default_sql: str
+    priv reference_table: str
+    priv reference_column: str
+    priv on_delete_action: str
+    priv error: str
 }
 
-fn column_of(name: str, kind: str) -> Column {
+priv fn column_of(name: str, kind: str) -> Column {
     let err = if valid_identifier(name) { "" } else { "invalid identifier: ${name}" }
     Column {
         name: name.clone(),
@@ -54,7 +54,7 @@ pub fn blob_column(name: str) -> Column { column_of(name, "BLOB") }
 pub fn bool_column(name: str) -> Column { column_of(name, "INTEGER") }
 pub fn timestamp_column(name: str) -> Column { column_of(name, "TEXT") }
 
-fn Column.fail(move c: Column, msg: str) -> Column {
+priv fn Column.fail(move c: Column, msg: str) -> Column {
     if c.error.is_empty() { c.error = msg.clone() }
     c
 }
@@ -70,6 +70,10 @@ pub fn Column.default_int(move c: Column, n: i64) -> Column {
 }
 
 pub fn Column.default_float(move c: Column, f: f64) -> Column {
+    let big: f64 = 1.0e308
+    if f != f || f > big || f < -big {
+        return c.fail("float default must be finite")
+    }
     c.default_sql = " DEFAULT ${f}"
     c
 }
@@ -82,6 +86,10 @@ pub fn Column.default_bool(move c: Column, b: bool) -> Column {
 // Text literal default: single quotes are doubled (SQLite escaping), so a
 // value like  o'clock  renders as  'o''clock'  and cannot break out.
 pub fn Column.default_text(move c: Column, s: str) -> Column {
+    if s.len() > 4096 { return c.fail("text default exceeds 4096 bytes") }
+    if !valid_text(s) {
+        return c.fail("text default contains a NUL byte or invalid UTF-8")
+    }
     c.default_sql = " DEFAULT '${s.replace("'", "''")}'"
     c
 }
@@ -133,10 +141,10 @@ pub fn Column.sql(c: Column) -> Result<str, str> {
 // ---------- tables ----------
 
 pub struct Table {
-    name: str
-    columns: Vec<Column>
-    foreign_keys: Vec<str>
-    error: str
+    priv name: str
+    priv columns: Vec<Column>
+    priv foreign_keys: Vec<str>
+    priv error: str
 }
 
 pub fn create_table(name: str) -> Table {
@@ -144,12 +152,20 @@ pub fn create_table(name: str) -> Table {
     Table { name: name.clone(), columns: Vec.new<Column>(), foreign_keys: Vec.new<str>(), error: err }
 }
 
-fn Table.fail(move t: Table, msg: str) -> Table {
+priv fn Table.fail(move t: Table, msg: str) -> Table {
     if t.error.is_empty() { t.error = msg.clone() }
     t
 }
 
 pub fn Table.column(move t: Table, column: Column) -> Table {
+    for existing in t.columns {
+        if existing.name == column.name {
+            return t.fail("duplicate column: ${column.name}")
+        }
+    }
+    if t.columns.len() >= max_columns() {
+        return t.fail("table column count exceeds ${max_columns()}")
+    }
     t.columns.push(column.clone())
     t
 }
@@ -179,13 +195,13 @@ pub fn Table.build(t: Table, if_not_exists: bool) -> Result<Query, str> {
     for fk in t.foreign_keys { parts.push(fk.clone()) }
     let guard = if if_not_exists { " IF NOT EXISTS" } else { "" }
     let sql = "CREATE TABLE${guard} \"${t.name}\" (${std.text.join(parts, ", ")})"
-    Query.new(sql, Vec.new<Value>()).validate()
+    query_make(sql, Vec.new<Value>()).validate()
 }
 
 pub fn drop_table(name: str, if_exists: bool) -> Result<Query, str> {
     if !valid_identifier(name) { return .Err("invalid identifier: ${name}") }
     let guard = if if_exists { " IF EXISTS" } else { "" }
-    Query.new("DROP TABLE${guard} \"${name}\"", Vec.new<Value>()).validate()
+    query_make("DROP TABLE${guard} \"${name}\"", Vec.new<Value>()).validate()
 }
 
 // ---------- indexes & alterations ----------
@@ -194,72 +210,221 @@ pub fn create_index(name: str, table: str, columns: Vec<str>, unique: bool, if_n
     if !valid_identifier(name) { return .Err("invalid identifier: ${name}") }
     if !valid_identifier(table) { return .Err("invalid identifier: ${table}") }
     if columns.is_empty() { return .Err("index ${name} has no columns") }
+    if columns.len() > 32 { return .Err("index column count exceeds 32") }
     for c in columns {
         if !valid_identifier(c) { return .Err("invalid identifier: ${c}") }
+    }
+    let i: u64 = 0
+    loop {
+        if i >= columns.len() { break }
+        let j = i + 1
+        loop {
+            if j >= columns.len() { break }
+            if columns[i] == columns[j] {
+                return .Err("duplicate index column: ${columns[i]}")
+            }
+            j = j + 1
+        }
+        i = i + 1
     }
     let uniq = if unique { " UNIQUE" } else { "" }
     let guard = if if_not_exists { " IF NOT EXISTS" } else { "" }
     let sql = "CREATE${uniq} INDEX${guard} \"${name}\" ON \"${table}\" (${quoted_list(columns)})"
-    Query.new(sql, Vec.new<Value>()).validate()
+    query_make(sql, Vec.new<Value>()).validate()
 }
 
 pub fn drop_index(name: str, if_exists: bool) -> Result<Query, str> {
     if !valid_identifier(name) { return .Err("invalid identifier: ${name}") }
     let guard = if if_exists { " IF EXISTS" } else { "" }
-    Query.new("DROP INDEX${guard} \"${name}\"", Vec.new<Value>()).validate()
+    query_make("DROP INDEX${guard} \"${name}\"", Vec.new<Value>()).validate()
 }
 
 pub fn add_column(table: str, column: Column) -> Result<Query, str> {
     if !valid_identifier(table) { return .Err("invalid identifier: ${table}") }
     let rendered = column.sql()
     if rendered is .Err(m) { return .Err(m.clone()) }
-    Query.new("ALTER TABLE \"${table}\" ADD COLUMN ${ok_str(rendered, "")}", Vec.new<Value>()).validate()
+    query_make("ALTER TABLE \"${table}\" ADD COLUMN ${ok_str(rendered, "")}", Vec.new<Value>()).validate()
 }
 
 pub fn rename_table(from: str, to: str) -> Result<Query, str> {
     if !valid_identifier(from) { return .Err("invalid identifier: ${from}") }
     if !valid_identifier(to) { return .Err("invalid identifier: ${to}") }
-    Query.new("ALTER TABLE \"${from}\" RENAME TO \"${to}\"", Vec.new<Value>()).validate()
+    query_make("ALTER TABLE \"${from}\" RENAME TO \"${to}\"", Vec.new<Value>()).validate()
 }
 
 pub fn rename_column(table: str, from: str, to: str) -> Result<Query, str> {
     if !valid_identifier(table) { return .Err("invalid identifier: ${table}") }
     if !valid_identifier(from) { return .Err("invalid identifier: ${from}") }
     if !valid_identifier(to) { return .Err("invalid identifier: ${to}") }
-    Query.new("ALTER TABLE \"${table}\" RENAME COLUMN \"${from}\" TO \"${to}\"", Vec.new<Value>()).validate()
+    query_make("ALTER TABLE \"${table}\" RENAME COLUMN \"${from}\" TO \"${to}\"", Vec.new<Value>()).validate()
 }
 
 pub fn drop_column(table: str, column: str) -> Result<Query, str> {
     if !valid_identifier(table) { return .Err("invalid identifier: ${table}") }
     if !valid_identifier(column) { return .Err("invalid identifier: ${column}") }
-    Query.new("ALTER TABLE \"${table}\" DROP COLUMN \"${column}\"", Vec.new<Value>()).validate()
+    query_make("ALTER TABLE \"${table}\" DROP COLUMN \"${column}\"", Vec.new<Value>()).validate()
 }
 
 // ---------- migrations ----------
+//
+// Every migration carries a checksum over its version, name and the
+// exact up/down queries (SQL text plus typed parameters), computed
+// with BLAKE3 over a length-prefixed canonical encoding. The checksum
+// is stored beside the version when the migration applies; on every
+// later run the stored rows are read back from the database and
+// checked against the definitions in code before anything executes,
+// so editing an already-applied migration is an error, not a silent
+// divergence.
+//
+// apply() and rollback_last() hold the migration lock for the whole
+// run: BEGIN IMMEDIATE takes the database write lock up front (with a
+// zero busy timeout, so contention fails at once), all pending
+// migrations and their records commit together, and any failure
+// rolls the whole run back. A second migrator, on this connection or
+// another one, cannot interleave. Applied state is always read from
+// the database inside the lock; callers never supply it.
 
 pub struct Migration {
-    version: i64
-    name: str
-    up: Vec<Query>
-    down: Vec<Query>
+    priv version: i64
+    priv name: str
+    priv up: Vec<Query>
+    priv down: Vec<Query>
+    priv error: str
 }
 
 pub fn Migration.new(version: i64, name: str) -> Migration {
-    Migration { version: version, name: name.clone(), up: Vec.new<Query>(), down: Vec.new<Query>() }
+    let err = ""
+    if version < 1 || version > 999999999 {
+        err = "migration version must be between 1 and 999999999"
+    } else if name.is_empty() || name.len() > 128 {
+        err = "migration name must be between 1 and 128 bytes"
+    } else if !valid_text(name) {
+        err = "migration name contains a NUL byte or invalid UTF-8"
+    } else {
+        let i: u64 = 0
+        loop {
+            if i >= name.len() { break }
+            let b = name.byte(i)
+            let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+                || (b >= 48 && b <= 57) || b == 95 || b == 45 || b == 32
+            if !ok { err = "migration name has a character outside [A-Za-z0-9 _-]" }
+            i = i + 1
+        }
+    }
+    Migration {
+        version: version,
+        name: name.clone(),
+        up: Vec.new<Query>(),
+        down: Vec.new<Query>(),
+        error: err,
+    }
 }
 
+pub fn Migration.version(m: Migration) -> i64 { m.version }
+pub fn Migration.name(m: Migration) -> str { m.name.clone() }
+
 pub fn Migration.add_up(move m: Migration, q: Query) -> Migration {
+    if m.up.len() >= 1000 && m.error.is_empty() {
+        m.error = "migration up query count exceeds 1000"
+    }
+    let checked = q.validate()
+    if checked is .Err(msg) && m.error.is_empty() { m.error = msg.clone() }
     m.up.push(q.clone())
     m
 }
 
 pub fn Migration.add_down(move m: Migration, q: Query) -> Migration {
+    if m.down.len() >= 1000 && m.error.is_empty() {
+        m.error = "migration down query count exceeds 1000"
+    }
+    let checked = q.validate()
+    if checked is .Err(msg) && m.error.is_empty() { m.error = msg.clone() }
     m.down.push(q.clone())
     m
 }
 
+// Canonical, length-prefixed encoding of one query for the checksum:
+// SQL text, then each parameter with its type tag and exact bytes.
+priv fn checksum_feed_query(mut h: std.hash.Blake3, q: Query) {
+    let sql_bytes: Vec<u8> = std.bytes.of_str(q.sql)
+    let head = Vec.new<u8>()
+    head.push_u64_le(sql_bytes.len())
+    head.push_u64_le(q.params.len())
+    h.update(head)
+    h.update(sql_bytes)
+    for value in q.params {
+        match value {
+            .Null => { h.update(b"null") },
+            .Bool(b) => { h.update(if b { b"bool:1" } else { b"bool:0" }) },
+            .Int(n) => {
+                let text_bytes: Vec<u8> = std.bytes.of_str("${n}")
+                let buf = Vec.new<u8>()
+                buf.push_u64_le(text_bytes.len())
+                h.update(b"int:")
+                h.update(buf)
+                h.update(text_bytes)
+            },
+            .Float(f) => {
+                let text_bytes: Vec<u8> = std.bytes.of_str("${f}")
+                let buf = Vec.new<u8>()
+                buf.push_u64_le(text_bytes.len())
+                h.update(b"float:")
+                h.update(buf)
+                h.update(text_bytes)
+            },
+            .Text(text_value) => {
+                let text_bytes: Vec<u8> = std.bytes.of_str(text_value)
+                let buf = Vec.new<u8>()
+                buf.push_u64_le(text_bytes.len())
+                h.update(b"text:")
+                h.update(buf)
+                h.update(text_bytes)
+            },
+            .Blob(xs) => {
+                let buf = Vec.new<u8>()
+                buf.push_u64_le(xs.len())
+                h.update(b"blob:")
+                h.update(buf)
+                h.update(xs)
+            },
+        }
+    }
+}
+
+// "blake3:<64 hex>" over version, name, up queries and down queries.
+// Any edit to an applied migration changes this value.
+pub fn Migration.checksum(m: Migration) -> str {
+    let h = std.hash.Blake3.new()
+    let head = Vec.new<u8>()
+    let version_bytes: Vec<u8> = std.bytes.of_str("${m.version}")
+    head.push_u64_le(version_bytes.len())
+    let name_bytes: Vec<u8> = std.bytes.of_str(m.name)
+    head.push_u64_le(name_bytes.len())
+    head.push_u64_le(m.up.len())
+    head.push_u64_le(m.down.len())
+    h.update(b"bloodstack-orm migration v1")
+    h.update(head)
+    h.update(version_bytes)
+    h.update(name_bytes)
+    for q in m.up { checksum_feed_query(mut h, q) }
+    h.update(b"down")
+    for q in m.down { checksum_feed_query(mut h, q) }
+    let digest = h.finish()
+    let hex = "0123456789abcdef"
+    let out = "blake3:".clone()
+    let i: u64 = 0
+    loop {
+        if i >= 32 { break }
+        let byte = digest[i]
+        out.push(hex[byte.to_u64() / 16..byte.to_u64() / 16 + 1])
+        out.push(hex[byte.to_u64() % 16..byte.to_u64() % 16 + 1])
+        i = i + 1
+    }
+    out
+}
+
 pub struct Migrator {
-    migrations: Vec<Migration>
+    priv migrations: Vec<Migration>
 }
 
 pub fn Migrator.new() -> Migrator { Migrator { migrations: Vec.new<Migration>() } }
@@ -269,19 +434,32 @@ pub fn Migrator.add(move m: Migrator, migration: Migration) -> Migrator {
     m
 }
 
+// One row of schema_migrations as read back from the database.
+pub struct AppliedMigration {
+    pub version: i64
+    pub name: str
+    pub checksum: str
+}
+
 pub fn Migrator.ensure_table_query() -> Query {
-    let sql = "CREATE TABLE IF NOT EXISTS \"schema_migrations\" (\"version\" INTEGER PRIMARY KEY, \"name\" TEXT NOT NULL, \"applied_at\" TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
-    Query.new(sql, Vec.new<Value>())
+    let sql = "CREATE TABLE IF NOT EXISTS \"schema_migrations\" (\"version\" INTEGER PRIMARY KEY, \"name\" TEXT NOT NULL, \"checksum\" TEXT NOT NULL DEFAULT '', \"applied_at\" TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+    query_make(sql, Vec.new<Value>())
 }
 
 pub fn Migrator.applied_query() -> Result<Query, str> {
-    select("schema_migrations").column("version").order_by("version", "asc").build()
+    select("schema_migrations")
+        .column("version").column("name").column("checksum")
+        .order_by("version", "asc")
+        .limit(max_limit())
+        .build()
 }
 
 pub fn Migrator.record_query(migration: Migration) -> Result<Query, str> {
+    if !migration.error.is_empty() { return .Err(migration.error.clone()) }
     insert_into("schema_migrations")
         .set("version", int(migration.version))
         .set("name", text(migration.name))
+        .set("checksum", text(migration.checksum()))
         .build()
 }
 
@@ -289,11 +467,7 @@ pub fn Migrator.remove_query(migration: Migration) -> Result<Query, str> {
     delete_from("schema_migrations").where_eq("version", int(migration.version)).build()
 }
 
-fn ok_migrations(r: Result<Vec<Migration>, str>) -> Vec<Migration> {
-    match r { .Ok(v) => v.clone(), .Err(_) => Vec.new<Migration>() }
-}
-
-fn sorted_migrations(migrations: Vec<Migration>) -> Vec<Migration> {
+priv fn sorted_migrations(migrations: Vec<Migration>) -> Vec<Migration> {
     let out = migrations.clone()
     let n = out.len()
     let i: u64 = 0
@@ -314,14 +488,26 @@ fn sorted_migrations(migrations: Vec<Migration>) -> Vec<Migration> {
     out
 }
 
-fn version_applied(applied: Vec<i64>, version: i64) -> bool {
+priv fn version_applied(applied: Vec<i64>, version: i64) -> bool {
     for v in applied { if v == version { return true } }
     false
 }
 
-// Migrations not yet applied, in version order. Duplicate versions are
-// an error, caught here before anything runs.
-pub fn Migrator.pending(m: Migrator, applied: Vec<i64>) -> Result<Vec<Migration>, str> {
+// Validate the definition set itself: bounded count, every migration
+// well-formed with at least one up query, no duplicate versions.
+// Returns the definitions in version order.
+priv fn Migrator.checked_definitions(m: Migrator, require_up: bool) -> Result<Vec<Migration>, str> {
+    if m.migrations.len() > 10000 {
+        return .Err("migration count ${m.migrations.len()} exceeds 10000")
+    }
+    for mig in m.migrations {
+        if !mig.error.is_empty() {
+            return .Err("migration ${mig.version} (${mig.name}): ${mig.error}")
+        }
+        if require_up && mig.up.is_empty() {
+            return .Err("migration ${mig.version} (${mig.name}) has no up queries")
+        }
+    }
     let sorted = sorted_migrations(m.migrations)
     let i: u64 = 0
     loop {
@@ -331,6 +517,15 @@ pub fn Migrator.pending(m: Migrator, applied: Vec<i64>) -> Result<Vec<Migration>
         }
         i = i + 1
     }
+    .Ok(sorted)
+}
+
+// Migrations not yet applied, in version order. Duplicate versions and
+// malformed definitions are errors, caught before anything runs.
+pub fn Migrator.pending(m: Migrator, applied: Vec<i64>) -> Result<Vec<Migration>, str> {
+    let checked = m.checked_definitions(false)
+    if checked is .Err(msg) { return .Err(msg.clone()) }
+    let sorted = match checked { .Ok(xs) => xs.clone(), .Err(_) => Vec.new<Migration>() }
     let out = Vec.new<Migration>()
     for mig in sorted {
         if !version_applied(applied, mig.version) { out.push(mig.clone()) }
@@ -338,46 +533,239 @@ pub fn Migrator.pending(m: Migrator, applied: Vec<i64>) -> Result<Vec<Migration>
     .Ok(out)
 }
 
-// Apply every pending migration, each in its own transaction together
-// with its schema_migrations record. Stops at the first failure (that
-// migration is rolled back; earlier ones stay applied). Returns the
-// versions applied by this call.
-pub fn Migrator.apply(m: Migrator, mut conn: Connection, applied: Vec<i64>) -> Result<Vec<i64>, str> needs { Sqlite } {
+// Check stored rows against the definitions. Every applied row must
+// have a definition with the same name and checksum, and the applied
+// set must be exactly the lowest versions in order: a changed,
+// renamed, reordered or unknown applied migration stops the run.
+// Rows stored before checksums existed carry an empty checksum; those
+// are reported by version so the caller can backfill them inside the
+// lock (trust on upgrade, once) instead of failing forever.
+priv fn Migrator.verify_applied(
+    m: Migrator,
+    definitions: Vec<Migration>,
+    applied: Vec<AppliedMigration>,
+) -> Result<Vec<i64>, str> {
+    if applied.len() > definitions.len() {
+        return .Err("database holds ${applied.len()} applied migrations for ${definitions.len()} definitions; refusing to continue")
+    }
+    let legacy = Vec.new<i64>()
+    let i: u64 = 0
+    loop {
+        if i >= applied.len() { break }
+        let row = applied[i].clone()
+        let definition = definitions[i].clone()
+        if row.version != definition.version {
+            return .Err("applied migration ${row.version} is out of order (expected ${definition.version}); refusing to continue")
+        }
+        if row.name != definition.name {
+            return .Err("applied migration ${row.version} was renamed from '${row.name}' to '${definition.name}'; refusing to continue")
+        }
+        if row.checksum.is_empty() {
+            legacy.push(row.version)
+        } else if row.checksum != definition.checksum() {
+            return .Err("applied migration ${row.version} (${row.name}) has changed since it was applied (checksum mismatch); refusing to continue")
+        }
+        i = i + 1
+    }
+    .Ok(legacy)
+}
+
+// Read and type-check the stored rows. Runs inside the lock, after the
+// table is ensured and upgraded.
+priv fn Migrator.read_applied(m: Migrator, mut conn: Connection) -> Result<Vec<AppliedMigration>, str> needs { Sqlite } {
+    let query = Migrator.applied_query()
+    if query is .Err(msg) { return .Err(msg.clone()) }
+    let rows = conn.query(ok_query(query))
+    if rows is .Err(msg) { return .Err(msg.clone()) }
+    let found = match rows { .Ok(xs) => xs.clone(), .Err(_) => Vec.new<Row>() }
+    let out = Vec.new<AppliedMigration>()
+    for row in found {
+        let version = row.int("version")
+        let name = row.text("name")
+        let checksum = row.text("checksum")
+        if version is .None || name is .None || checksum is .None {
+            return .Err("schema_migrations row has a value of the wrong type; refusing to continue")
+        }
+        let v = version ?? 0
+        let n = name ?? ""
+        let c = checksum ?? ""
+        if v < 1 || !valid_text(n) || !valid_text(c) {
+            return .Err("schema_migrations row ${v} is malformed; refusing to continue")
+        }
+        out.push(AppliedMigration { version: v, name: n.clone(), checksum: c.clone() })
+    }
+    .Ok(out)
+}
+
+// Ensure schema_migrations exists with a checksum column. A table
+// created before checksums existed gains the column here; its rows
+// keep the empty checksum and are backfilled by the caller.
+priv fn Migrator.ensure_table(m: Migrator, mut conn: Connection) -> Result<bool, str> needs { Sqlite } {
     let ensured = conn.execute(Migrator.ensure_table_query())
     if ensured is .Err(msg) { return .Err(msg.clone()) }
-    let pending = m.pending(applied)
-    if pending is .Err(msg) { return .Err(msg.clone()) }
+    let info = conn.query(query_make(
+        "PRAGMA table_info(\"schema_migrations\")", Vec.new<Value>()))
+    if info is .Err(msg) { return .Err(msg.clone()) }
+    let rows = match info { .Ok(xs) => xs.clone(), .Err(_) => Vec.new<Row>() }
+    if rows.is_empty() { return .Ok(true) }
+    for row in rows {
+        if (row.text("name") ?? "") == "checksum" { return .Ok(true) }
+    }
+    let altered = conn.execute(query_make(
+        "ALTER TABLE \"schema_migrations\" ADD COLUMN \"checksum\" TEXT NOT NULL DEFAULT ''",
+        Vec.new<Value>()))
+    if altered is .Err(msg) { return .Err(msg.clone()) }
+    .Ok(true)
+}
+
+// Shared locked section: verify stored state, backfill legacy
+// checksums, and hand back definitions plus applied rows. The caller
+// commits or rolls back; this helper only rolls back on its own
+// failure paths through the caller's error handling.
+priv fn Migrator.locked_state(
+    m: Migrator,
+    mut conn: Connection,
+) -> Result<Vec<AppliedMigration>, str> needs { Sqlite } {
+    let ensured = m.ensure_table(mut conn)
+    if ensured is .Err(msg) { return .Err(msg.clone()) }
+    let applied = m.read_applied(mut conn)
+    if applied is .Err(msg) { return .Err(msg.clone()) }
+    let rows = match applied { .Ok(xs) => xs.clone(), .Err(_) => Vec.new<AppliedMigration>() }
+    let checked = m.checked_definitions(true)
+    if checked is .Err(msg) { return .Err(msg.clone()) }
+    let definitions = match checked { .Ok(xs) => xs.clone(), .Err(_) => Vec.new<Migration>() }
+    let verified = m.verify_applied(definitions, rows)
+    if verified is .Err(msg) { return .Err(msg.clone()) }
+    let legacy = match verified { .Ok(xs) => xs.clone(), .Err(_) => Vec.new<i64>() }
+    for version in legacy {
+        for definition in definitions {
+            if definition.version == version {
+                let backfill = update_table("schema_migrations")
+                    .set("checksum", text(definition.checksum()))
+                    .where_eq("version", int(version))
+                    .build()
+                if backfill is .Err(msg) { return .Err(msg.clone()) }
+                let ran = conn.execute(ok_query(backfill))
+                if ran is .Err(msg) { return .Err(msg.clone()) }
+            }
+        }
+    }
+    .Ok(rows)
+}
+
+// Apply every pending migration under the migration lock, in version
+// order, together with their schema_migrations records. Stored state
+// is read and verified inside the lock first; a changed applied
+// migration, a held lock, or any failing query aborts the whole run
+// with nothing applied. Returns the versions applied by this call.
+pub fn Migrator.apply(m: Migrator, mut conn: Connection) -> Result<Vec<i64>, str> needs { Sqlite } {
+    let checked = m.checked_definitions(true)
+    if checked is .Err(msg) { return .Err(msg.clone()) }
+    let definitions = match checked { .Ok(xs) => xs.clone(), .Err(_) => Vec.new<Migration>() }
+    let begun = connection_begin_immediate(mut conn)
+    if begun is .Err(msg) { return .Err(msg.clone()) }
+    let state = m.locked_state(mut conn)
+    if state is .Err(msg) {
+        let _ = conn.rollback()
+        return .Err(msg.clone())
+    }
+    let applied = match state { .Ok(xs) => xs.clone(), .Err(_) => Vec.new<AppliedMigration>() }
     let done = Vec.new<i64>()
-    for mig in ok_migrations(pending) {
+    let i = applied.len()
+    loop {
+        if i >= definitions.len() { break }
+        let mig = definitions[i].clone()
+        for q in mig.up {
+            let ran = conn.execute(q.clone())
+            if ran is .Err(msg) {
+                let _ = conn.rollback()
+                return .Err("migration ${mig.version} (${mig.name}) failed: ${msg}")
+            }
+        }
         let record = Migrator.record_query(mig)
-        if record is .Err(msg) { return .Err(msg.clone()) }
-        let batch = mig.up.clone()
-        batch.push(ok_query(record))
-        let ran = conn.run_in_transaction(batch)
-        if ran is .Err(msg) { return .Err("migration ${mig.version} (${mig.name}) failed: ${msg}") }
+        if record is .Err(msg) {
+            let _ = conn.rollback()
+            return .Err(msg.clone())
+        }
+        let recorded = conn.execute(ok_query(record))
+        if recorded is .Err(msg) {
+            let _ = conn.rollback()
+            return .Err("migration ${mig.version} (${mig.name}) failed: ${msg}")
+        }
         done.push(mig.version)
+        i = i + 1
+    }
+    let committed = conn.commit()
+    if committed is .Err(msg) {
+        let _ = conn.rollback()
+        return .Err(msg.clone())
     }
     .Ok(done)
 }
 
-// Roll back the highest applied migration (its down queries + removing
-// its record, atomically). Returns the version rolled back, if any.
-pub fn Migrator.rollback_last(m: Migrator, mut conn: Connection, applied: Vec<i64>) -> Result<Option<i64>, str> needs { Sqlite } {
-    if applied.is_empty() { return .Ok(.None) }
-    let highest = applied[0]
-    for v in applied { if v > highest { highest = v } }
-    let target: Option<Migration> = .None
-    for mig in m.migrations {
-        if mig.version == highest { target = .Some(mig.clone()) }
+// Roll back the highest applied migration under the migration lock:
+// its down queries plus removing its record, atomically. Stored state
+// is verified first, so a changed applied migration also blocks
+// rollback. Returns the version rolled back, if any.
+pub fn Migrator.rollback_last(m: Migrator, mut conn: Connection) -> Result<Option<i64>, str> needs { Sqlite } {
+    let checked = m.checked_definitions(true)
+    if checked is .Err(msg) { return .Err(msg.clone()) }
+    let definitions = match checked { .Ok(xs) => xs.clone(), .Err(_) => Vec.new<Migration>() }
+    let begun = connection_begin_immediate(mut conn)
+    if begun is .Err(msg) { return .Err(msg.clone()) }
+    let state = m.locked_state(mut conn)
+    if state is .Err(msg) {
+        let _ = conn.rollback()
+        return .Err(msg.clone())
     }
-    if target is .None { return .Err("no migration found for applied version ${highest}") }
-    let mig = target ?? Migration.new(0, "")
-    if mig.down.is_empty() { return .Err("migration ${mig.version} (${mig.name}) has no down queries") }
+    let applied = match state { .Ok(xs) => xs.clone(), .Err(_) => Vec.new<AppliedMigration>() }
+    if applied.is_empty() {
+        let committed = conn.commit()
+        if committed is .Err(msg) { return .Err(msg.clone()) }
+        return .Ok(.None)
+    }
+    let mig = definitions[applied.len() - 1].clone()
+    if mig.down.is_empty() {
+        let _ = conn.rollback()
+        return .Err("migration ${mig.version} (${mig.name}) has no down queries")
+    }
+    for q in mig.down {
+        let ran = conn.execute(q.clone())
+        if ran is .Err(msg) {
+            let _ = conn.rollback()
+            return .Err("rollback of migration ${mig.version} failed: ${msg}")
+        }
+    }
     let remove = Migrator.remove_query(mig)
-    if remove is .Err(msg) { return .Err(msg.clone()) }
-    let batch = mig.down.clone()
-    batch.push(ok_query(remove))
-    let ran = conn.run_in_transaction(batch)
-    if ran is .Err(msg) { return .Err("rollback of migration ${mig.version} failed: ${msg}") }
+    if remove is .Err(msg) {
+        let _ = conn.rollback()
+        return .Err(msg.clone())
+    }
+    let removed = conn.execute(ok_query(remove))
+    if removed is .Err(msg) {
+        let _ = conn.rollback()
+        return .Err("rollback of migration ${mig.version} failed: ${msg}")
+    }
+    let committed = conn.commit()
+    if committed is .Err(msg) {
+        let _ = conn.rollback()
+        return .Err(msg.clone())
+    }
     .Ok(.Some(mig.version))
+}
+
+// Applied migrations as stored, verified against the definitions.
+// Read-only: takes no lock and applies nothing.
+pub fn Migrator.applied(m: Migrator, mut conn: Connection) -> Result<Vec<AppliedMigration>, str> needs { Sqlite } {
+    let checked = m.checked_definitions(true)
+    if checked is .Err(msg) { return .Err(msg.clone()) }
+    let definitions = match checked { .Ok(xs) => xs.clone(), .Err(_) => Vec.new<Migration>() }
+    let ensured = m.ensure_table(mut conn)
+    if ensured is .Err(msg) { return .Err(msg.clone()) }
+    let applied = m.read_applied(mut conn)
+    if applied is .Err(msg) { return .Err(msg.clone()) }
+    let rows = match applied { .Ok(xs) => xs.clone(), .Err(_) => Vec.new<AppliedMigration>() }
+    let verified = m.verify_applied(definitions, rows)
+    if verified is .Err(msg) { return .Err(msg.clone()) }
+    .Ok(rows)
 }

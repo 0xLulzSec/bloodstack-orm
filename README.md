@@ -15,23 +15,48 @@ test asserts it equals the pin.
 
 ## Security model
 
-Values are **never interpolated into SQL text**. Every value travels in
-`Query.params` and is bound by the driver with `sqlite3_bind_*` to a
+Values are **never interpolated into SQL text**. Every value travels as a
+bound parameter and is bound by the driver with `sqlite3_bind_*` to a
 `?` placeholder:
 
 ```blood
 let q = select("users").where_eq("name", text("x'; DROP TABLE users; --")).build()
-// q.sql    == SELECT * FROM "users" WHERE "name" = ?
-// q.params == [Text("x'; DROP TABLE users; --")]
+// q.sql()    == SELECT * FROM "users" WHERE "name" = ?
+// q.params() == [Text("x'; DROP TABLE users; --")]
 ```
 
-Identifiers cannot be bound as parameters in SQLite, so table and column
-names are validated against `[A-Za-z_][A-Za-z0-9_]*` (optionally
-`table.column`) and double-quoted; anything else is an error. Operators,
-sort directions, aggregate functions, join kinds and referential actions
-are allow-listed. There is deliberately no raw-fragment API. Updates and
-deletes refuse to build without a `WHERE` clause unless you explicitly
-call `allow_all_rows()`.
+There is no raw-SQL escape hatch. `Query` is opaque: its fields and its
+constructor are private to this package, and the `Sqlite` service methods
+are private too (the service itself is public only so a program root can
+`provide { Sqlite }`). Builders in this package are the only source of
+`Query` values, and every builder emits parameterized SQL. Schema shapes
+the builders cannot express (composite keys, check constraints, triggers,
+views) are out of scope rather than a reason to reopen that door.
+
+Identifiers cannot be bound as parameters in SQLite, so they are
+validated and double-quoted. A single identifier matches
+`[A-Za-z_][A-Za-z0-9_]*`, is at most 64 bytes, and never uses the reserved
+`sqlite_` prefix. Table names, column definitions, index names, aliases
+and `RETURNING` lists must be single identifiers; only column references
+in select lists, `WHERE`/`GROUP BY`/`ORDER BY` and join sides may use the
+`table.column` form, so a dotted table name cannot reach into another
+attached database. Operators, sort directions, aggregate functions, join
+kinds and referential actions are allow-listed. Updates and deletes
+refuse to build without a `WHERE` clause unless you explicitly call
+`allow_all_rows()`.
+
+Parameters are validated at build time and again at execution time:
+placeholder and parameter counts must agree (the driver also checks the
+prepared statement's own parameter count), the count stays inside the
+database limit of 32766, text parameters and identifiers reject NUL
+bytes and invalid UTF-8, text and blob parameters are capped at 16 MiB,
+float parameters must be finite, `NULL` only compares through
+`where_null` / `where_not_null`, `LIKE` patterns must be text, and `IN`
+lists and `BETWEEN` bounds reject `NULL`. Text read back from a database
+file is checked the same way; invalid UTF-8 in a text column is an error,
+never a lossy decode. Duplicate columns in inserts, updates, table
+definitions and indexes are rejected, as are upsert conflict targets that
+are not insert columns.
 
 ## Install
 
@@ -43,7 +68,7 @@ Or vendor the package and add it as a path dependency in `package.blood`.
 Because the driver uses FFI, the dependency needs FFI access granted:
 
 ```blood
-Dep { name: "bloodstack_orm", source: .Git { url: "https://github.com/0xLulzSec/bloodstack-orm.git", tag: "v0.2.0" }, caps: [.Fs], allow_ffi: true }
+Dep { name: "bloodstack_orm", source: .Git { url: "https://github.com/0xLulzSec/bloodstack-orm.git", tag: "v0.2.0" }, caps: [], allow_ffi: true }
 ```
 
 ## Execution
@@ -213,15 +238,29 @@ let migrator = Migrator.new()
     .add(Migration.new(1, "create_users").add_up(create_users_q).add_down(drop_users_q))
     .add(Migration.new(2, "create_posts").add_up(create_posts_q).add_down(drop_posts_q))
 
-let applied_now = migrator.apply(mut conn, already_applied_versions)
-let rolled_back = migrator.rollback_last(mut conn, applied_versions)
+let applied_now = migrator.apply(mut conn)
+let rolled_back = migrator.rollback_last(mut conn)
+let stored = migrator.applied(mut conn)   // verified, read-only
 ```
 
-Each migration runs in its own transaction together with its
-`schema_migrations` record; a failure rolls that migration back and stops
-the run. Duplicate versions are rejected before anything executes. The
-caller supplies the already-applied versions (read them with
-`Migrator.applied_query()`); `apply` returns the versions it applied.
+Applied state is always read from the database by the migrator itself;
+callers never supply it. Each migration carries a BLAKE3 checksum over
+its version, name and the exact up/down queries (SQL text plus typed
+parameters), stored in `schema_migrations` when it applies. Every run
+verifies the stored rows against the definitions in code before anything
+executes: an edited, renamed, reordered or unknown applied migration is
+an error, and so is a duplicate version or a malformed definition
+(versions 1..999999999, names of 1..128 bytes from `[A-Za-z0-9 _-]`).
+
+`apply` and `rollback_last` hold the migration lock for the whole run:
+`BEGIN IMMEDIATE` takes the database write lock up front with a zero busy
+timeout, so a second migrator — on the same connection or another one —
+fails at once instead of interleaving. All pending migrations and their
+records commit together; any failure rolls the whole run back. `apply`
+returns the versions it applied. A `schema_migrations` table created
+before checksums existed gains the checksum column on the next run and
+its rows are backfilled from the current definitions once (trust on
+upgrade); after that, edits are detected like any other.
 
 ## Transactions
 
@@ -239,14 +278,17 @@ conn.run_in_transaction(batch)   // BEGIN, all queries, COMMIT;
 
 ## Example and tests
 
-`blood run` executes the program in `main.blood` (also reproduced in
-`examples/README.md`): it opens a real database file in `/tmp`, creates
+`blood run` in `examples/` executes the example program in
+`examples/main.blood`: it opens a real database file in `/tmp`, creates
 the table, saves a model record and reads it back. `blood test` runs
-the suite: builder and parameterization tests, plus real-driver tests
-in `sqlite_tests.blood` that run CRUD, blob/float/null/boolean
-round-trips, constraint errors, persistence across close and reopen,
-migrations with rollback, and transactions with savepoints against
-actual database files in `/tmp`.
+the suite: builder and parameterization tests, real-driver tests in
+`sqlite_tests.blood` (CRUD, blob/float/null/boolean round-trips,
+constraint errors, persistence across close and reopen, migrations with
+rollback, transactions with savepoints against actual database files in
+`/tmp`), and negative tests in `security_tests.blood` covering parameter
+count and type validation, NUL and invalid UTF-8 rejection, strict
+identifiers, migration checksum and lock behaviour, and the history and
+pagination bounds.
 
 ## Limits
 
@@ -261,11 +303,20 @@ actual database files in `/tmp`.
   type. `Row.boolean()` / `Record.boolean()` convert.
 - Timestamps are caller-supplied ISO-8601 text bound as parameters;
   the package does not read the clock.
-- History (`history_sql`, `history_len`) records every attempted
-  statement, including ones SQLite then rejected.
+- History is a bounded window of the most recent 1000 attempted
+  statements (including ones SQLite then rejected), oldest dropped
+  first. `history_len`, `history_dropped`, `history_sql`,
+  `history_page(offset, limit)` (limit capped at 100) and
+  `clear_history` inspect it; indexes address the retained window.
+- Result and input sizes are capped so memory stays bounded: `limit`
+  1..10000, `offset` at most 10000000, `paginate` page 1..100000 and
+  page size 1..1000, `IN` lists at most 10000 values, at most 2000
+  columns, 100000 result rows, 1000 queries per transaction batch and
+  10000 migrations. `Model.all` and relation queries apply the 10000
+  row cap; use `all_limited` or `paginate` for explicit paging.
 - Schema changes beyond the builder helpers (composite keys, check
-  constraints, triggers, views) need hand-written `Query` values;
-  they still bind parameters and run through the same driver.
+  constraints, triggers, views) are not expressible: there is no
+  caller-supplied SQL text anywhere in the public API.
 
 ## License
 

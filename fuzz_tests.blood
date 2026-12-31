@@ -1,0 +1,58 @@
+namespace bloodstack_orm
+
+// Deterministic fuzz harness for identifier validation and query
+// budgets: mutated identifiers must never reach SQL text unquoted,
+// and limit/offset above the caps must fail the build. Fixed seed
+// corpus, fixed-seed LCG, bounded iterations.
+
+fn trust_next(state: u64) -> u64 {
+    (state * 1103515245 + 12345) % 2147483648
+}
+
+test "fuzz identifier validation deterministic corpus" {
+    let seeds = ["users", "user_profiles", "t2", "_private", "users.id"]
+    let alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.;'\"-()/*= \t"
+    let state: u64 = 27182818
+    let iter: u64 = 0
+    loop {
+        if iter >= 2000 { break }
+        state = trust_next(state)
+        let seed = seeds[state % seeds.len()]
+        let pos = state % seed.len()
+        state = trust_next(state)
+        let ch = alphabet[state % alphabet.len()..state % alphabet.len() + 1]
+        let mutated = "${seed[0..pos]}${ch}${seed[pos + 1..seed.len()]}"
+        let quoted = quote_identifier(mutated)
+        if quoted is .Ok(q) {
+            // A quoted identifier is exactly the input wrapped in
+            // double quotes, with no quote character inside.
+            assert q == "\"${mutated}\""
+            assert !mutated.contains("\"")
+            assert valid_identifier(mutated)
+        }
+        // Building a query with the mutated table name either fails
+        // or contains only the safely quoted form.
+        let built = select(mutated).build()
+        if built is .Ok(query) {
+            assert query.sql.contains("\"${mutated}\"")
+            assert !query.sql.contains(";")
+        }
+        iter = iter + 1
+    }
+}
+
+test "budget query limit offset and identifier caps" {
+    assert select("users").limit(max_limit()).build() is .Ok(_)
+    assert select("users").limit(max_limit() + 1).build() is .Err(_)
+    assert select("users").limit(0).build() is .Err(_)
+    assert select("users").offset(max_offset()).build() is .Ok(_)
+    assert select("users").offset(max_offset() + 1).build() is .Err(_)
+    let long_name = "a"
+    loop {
+        if long_name.len() > max_identifier_bytes() { break }
+        long_name = "${long_name}${long_name}"
+    }
+    assert !valid_identifier(long_name)
+    assert select(long_name).build() is .Err(_)
+    assert valid_identifier(long_name[0..max_identifier_bytes()].clone())
+}

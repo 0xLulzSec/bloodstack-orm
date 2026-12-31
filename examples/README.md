@@ -6,7 +6,7 @@ the `users` table if needed, saves a model record, reads it back and
 prints the row count:
 
 ```bash
-blood run
+cd examples && blood run
 # sqlite 3.50.4
 # inserted user id=1
 # found Ana <ana@example.com> age 31

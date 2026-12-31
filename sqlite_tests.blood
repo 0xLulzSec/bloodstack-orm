@@ -7,7 +7,7 @@ namespace bloodstack_orm
 fn must_query(r: Result<Query, str>) -> Query {
     match r {
         .Ok(q) => q.clone(),
-        .Err(m) => Query.new("SELECT '${m}'", Vec.new<Value>()),
+        .Err(_) => query_make("SELECT 1", Vec.new<Value>()),
     }
 }
 
@@ -152,7 +152,7 @@ test "sqlite crud against a real database file" {
         assert count_rows(mut conn, "users") == 1
 
         // Trailing second statement is refused, not dropped.
-        let multi = conn.execute(Query.new(
+        let multi = conn.execute(query_make(
             "SELECT 1; DROP TABLE users", Vec.new<Value>()))
         assert multi is .Err(_)
         assert count_rows(mut conn, "users") == 1
@@ -206,7 +206,7 @@ test "sqlite migrations apply roll back and reapply" {
                 .add_up(must_query(add_age))
                 .add_down(must_query(drop_column("users", "age"))))
 
-        let applied = migrator.apply(mut conn, Vec.new<i64>())
+        let applied = migrator.apply(mut conn)
         match applied {
             .Ok(versions) => assert versions.len() == 2 && versions[0] == 1 && versions[1] == 2,
             .Err(m) => assert m.is_empty(),
@@ -219,17 +219,14 @@ test "sqlite migrations apply roll back and reapply" {
                 .build()))
         assert count_rows(mut conn, "schema_migrations") == 2
 
-        // Applying again with the recorded versions is a no-op.
-        let recorded = Vec.new<i64>()
-        recorded.push(1)
-        recorded.push(2)
-        match migrator.apply(mut conn, recorded) {
+        // Applying again reads the stored state and is a no-op.
+        match migrator.apply(mut conn) {
             .Ok(versions) => assert versions.is_empty(),
             .Err(m) => assert m.is_empty(),
         }
 
         // Roll back version 2: the age column is really gone.
-        match migrator.rollback_last(mut conn, recorded) {
+        match migrator.rollback_last(mut conn) {
             .Ok(.Some(v)) => assert v == 2,
             _ => assert false,
         }

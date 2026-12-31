@@ -17,8 +17,8 @@ namespace bloodstack_orm
 // The program root provides the service once: provide { Sqlite }.
 
 pub struct ExecResult {
-    rows_affected: u64
-    last_insert_id: i64
+    pub rows_affected: u64
+    pub last_insert_id: i64
 }
 
 pub fn ExecResult.new(rows_affected: u64, last_insert_id: i64) -> ExecResult {
@@ -26,17 +26,18 @@ pub fn ExecResult.new(rows_affected: u64, last_insert_id: i64) -> ExecResult {
 }
 
 pub struct Connection {
-    driver: str
-    db: u64
-    path: str
-    history: Vec<Query>
-    queued_results: Vec<ExecResult>
-    result_pos: u64
-    queued_rows: Vec<Vec<Row>>
-    rows_pos: u64
-    depth: u64
-    fail_message: str
-    last_insert_id: i64
+    priv driver: str
+    priv db: u64
+    priv path: str
+    priv history: Vec<Query>
+    priv queued_results: Vec<ExecResult>
+    priv result_pos: u64
+    priv queued_rows: Vec<Vec<Row>>
+    priv rows_pos: u64
+    priv depth: u64
+    priv fail_message: str
+    priv last_insert_id: i64
+    priv history_dropped: u64
 }
 
 pub fn Connection.recording() -> Connection {
@@ -52,6 +53,7 @@ pub fn Connection.recording() -> Connection {
         depth: 0,
         fail_message: "",
         last_insert_id: 0,
+        history_dropped: 0,
     }
 }
 
@@ -74,6 +76,7 @@ pub fn Connection.open(path: str) -> Result<Connection, str> needs { Sqlite } {
             depth: 0,
             fail_message: "",
             last_insert_id: 0,
+            history_dropped: 0,
         }),
     }
 }
@@ -110,21 +113,70 @@ pub fn Connection.history_sql(c: Connection, index: u64) -> Option<str> {
     .Some(c.history[index].sql.clone())
 }
 
+// Retained history is a bounded window: at most max_history() entries,
+// oldest dropped first. history_dropped() counts entries that fell out
+// of the window; indexes address the retained window, oldest first.
+pub fn max_history() -> u64 { 1000 }
+pub fn max_history_page() -> u64 { 100 }
+
+pub fn Connection.history_dropped(c: Connection) -> u64 { c.history_dropped }
+
+pub fn Connection.history(c: Connection) -> Vec<Query> { c.history.clone() }
+
+pub fn Connection.clear_history(mut c: Connection) {
+    c.history = Vec.new<Query>()
+    c.history_dropped = 0
+}
+
+// One page of retained history SQL. limit is capped at
+// max_history_page(); an offset past the retained window is an
+// empty page, not an error.
+pub fn Connection.history_page(c: Connection, offset: u64, limit: u64) -> Result<Vec<str>, str> {
+    if limit == 0 || limit > max_history_page() {
+        return .Err("history page limit must be between 1 and ${max_history_page()}")
+    }
+    let out = Vec.new<str>()
+    let i = offset
+    loop {
+        if i >= c.history.len() || out.len() >= limit { break }
+        out.push(c.history[i].sql.clone())
+        i = i + 1
+    }
+    .Ok(out)
+}
+
+priv fn Connection.record(mut c: Connection, q: Query) {
+    if c.history.len() >= max_history() {
+        let i: u64 = 0
+        loop {
+            if i + 1 >= c.history.len() { break }
+            c.history[i] = c.history[i + 1].clone()
+            i = i + 1
+        }
+        let _ = c.history.pop() ?? q.clone()
+        c.history_dropped = c.history_dropped + 1
+    }
+    c.history.push(q.clone())
+}
+
 // Test/example scripting: the next execute()/query() returns this.
 pub fn Connection.queue_result(mut c: Connection, rows_affected: u64, last_insert_id: i64) {
+    if c.queued_results.len() - c.result_pos >= 1000 { return }
     c.queued_results.push(ExecResult.new(rows_affected, last_insert_id))
 }
 
 pub fn Connection.queue_rows(mut c: Connection, rows: Vec<Row>) {
+    if c.queued_rows.len() - c.rows_pos >= 1000 { return }
     c.queued_rows.push(rows.clone())
 }
 
 // The next execute()/query() fails with this message (once).
 pub fn Connection.fail_next(mut c: Connection, message: str) {
+    if message.len() > 4096 || !valid_text(message) { return }
     c.fail_message = message.clone()
 }
 
-fn Connection.check(mut c: Connection, q: Query) -> Result<Query, str> {
+priv fn Connection.check(mut c: Connection, q: Query) -> Result<Query, str> {
     let valid = q.validate()
     if valid is .Err(m) { return .Err(m) }
     if !c.fail_message.is_empty() {
@@ -132,7 +184,7 @@ fn Connection.check(mut c: Connection, q: Query) -> Result<Query, str> {
         c.fail_message = ""
         return .Err(msg.clone())
     }
-    c.history.push(q.clone())
+    c.record(q)
     .Ok(q.clone())
 }
 
@@ -174,6 +226,13 @@ pub fn Connection.query(mut c: Connection, q: Query) -> Result<Vec<Row>, str> ne
     if c.rows_pos < c.queued_rows.len() {
         let rows = c.queued_rows[c.rows_pos].clone()
         c.rows_pos = c.rows_pos + 1
+        if rows.len() > max_result_rows() {
+            return .Err("result row count ${rows.len()} exceeds ${max_result_rows()}")
+        }
+        for row in rows {
+            let checked = row.validate()
+            if checked is .Err(m) { return .Err(m.clone()) }
+        }
         return .Ok(rows)
     }
     .Ok(Vec.new<Row>())
@@ -206,13 +265,36 @@ pub fn Connection.query_int(mut c: Connection, q: Query) -> Result<Option<i64>, 
 // named sp_<depth> (generated from the depth counter, never caller text),
 // so nested units of work can roll back without aborting the outer one.
 
-fn plain_query(sql: str) -> Query { Query.new(sql, Vec.new<Value>()) }
+priv fn plain_query(sql: str) -> Query { query_make(sql, Vec.new<Value>()) }
 
 pub fn Connection.begin(mut c: Connection) -> Result<ExecResult, str> needs { Sqlite } {
     let sql = if c.depth == 0 { "BEGIN" } else { "SAVEPOINT \"sp_${c.depth}\"" }
     let r = c.execute(plain_query(sql))
     if r is .Ok(_) { c.depth = c.depth + 1 }
     r
+}
+
+// Migration lock: BEGIN IMMEDIATE takes the database write lock up
+// front, so a second migrator on another connection fails at once
+// instead of interleaving. The busy timeout is zeroed for the attempt
+// so contention is an immediate error, then restored either way.
+priv fn connection_begin_immediate(mut c: Connection) -> Result<ExecResult, str> needs { Sqlite } {
+    if c.depth != 0 {
+        return .Err("migration lock: a transaction is already open on this connection")
+    }
+    let zeroed = c.execute(plain_query("PRAGMA busy_timeout = 0"))
+    if zeroed is .Err(m) { return .Err(m.clone()) }
+    let begun = c.execute(plain_query("BEGIN IMMEDIATE"))
+    let restored = c.execute(plain_query("PRAGMA busy_timeout = 5000"))
+    if begun is .Err(m) {
+        return .Err("migration lock held by another connection: ${m}")
+    }
+    if restored is .Err(m) {
+        let _ = c.execute(plain_query("ROLLBACK"))
+        return .Err(m.clone())
+    }
+    c.depth = 1
+    begun
 }
 
 pub fn Connection.commit(mut c: Connection) -> Result<ExecResult, str> needs { Sqlite } {
@@ -241,6 +323,13 @@ pub fn Connection.rollback(mut c: Connection) -> Result<ExecResult, str> needs {
 // Run a batch atomically: BEGIN, every query, COMMIT; on the first
 // failure, ROLLBACK and return that error. Returns total rows affected.
 pub fn Connection.run_in_transaction(mut c: Connection, queries: Vec<Query>) -> Result<u64, str> needs { Sqlite } {
+    if queries.len() > 1000 {
+        return .Err("transaction batch of ${queries.len()} queries exceeds 1000")
+    }
+    for q in queries {
+        let checked = q.validate()
+        if checked is .Err(m) { return .Err(m.clone()) }
+    }
     let begun = c.begin()
     if begun is .Err(m) { return .Err(m) }
     let total: u64 = 0

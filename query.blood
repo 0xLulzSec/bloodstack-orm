@@ -9,6 +9,9 @@ namespace bloodstack_orm
 // bound as parameters in SQLite, so they are validated against a strict
 // allow-list pattern and double-quoted; anything else is an error.
 // Operators, sort directions, join kinds and DDL keywords are allow-listed.
+// Query is opaque: its fields and constructor are private to this package,
+// so the only way to obtain one is a builder in this package. There is no
+// caller-supplied SQL text anywhere in the public API.
 
 // ---------- values ----------
 
@@ -102,10 +105,151 @@ pub fn values_equal(a: Value, b: Value) -> bool {
     }
 }
 
+// ---------- bounds ----------
+//
+// Hard caps, enforced at build time and again at execution time. They keep
+// parameter counts inside the database limit, keep result and history
+// memory bounded, and turn oversized input into an error instead of a
+// driver failure or unbounded allocation.
+
+pub fn max_params() -> u64 { 32766 }
+pub fn max_text_bytes() -> u64 { 16777216 }
+pub fn max_blob_bytes() -> u64 { 16777216 }
+pub fn max_sql_bytes() -> u64 { 1048576 }
+pub fn max_identifier_bytes() -> u64 { 64 }
+pub fn max_limit() -> u64 { 10000 }
+pub fn max_offset() -> u64 { 10000000 }
+pub fn max_page_size() -> u64 { 1000 }
+pub fn max_page() -> u64 { 100000 }
+pub fn max_in_values() -> u64 { 10000 }
+pub fn max_columns() -> u64 { 2000 }
+pub fn max_result_rows() -> u64 { 100000 }
+
+// ---------- text validation ----------
+//
+// A str is UTF-8 by construction, but bytes can still arrive from a
+// database file or foreign code, and a NUL byte inside a str is legal in
+// Blood while being a terminator hazard at the C boundary. Both are
+// rejected here, for parameter text and for identifiers alike.
+
+priv fn valid_utf8_bytes(bytes: Vec<u8>) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= bytes.len() { break }
+        let b = bytes[i]
+        if b < 128 {
+            if b == 0 { return false }
+            i = i + 1
+            continue
+        }
+        let need: u64 = 0
+        let lo: u8 = 128
+        let hi: u8 = 191
+        if b >= 194 && b <= 223 {
+            need = 1
+        } else if b == 224 {
+            need = 2
+            lo = 160
+        } else if b >= 225 && b <= 236 {
+            need = 2
+        } else if b == 237 {
+            need = 2
+            hi = 159
+        } else if b >= 238 && b <= 239 {
+            need = 2
+        } else if b == 240 {
+            need = 3
+            lo = 144
+        } else if b >= 241 && b <= 243 {
+            need = 3
+        } else if b == 244 {
+            need = 3
+            hi = 143
+        } else {
+            return false
+        }
+        if i + need >= bytes.len() { return false }
+        let second = bytes[i + 1]
+        if second < lo || second > hi { return false }
+        let j: u64 = 2
+        loop {
+            if j > need { break }
+            let cont = bytes[i + j]
+            if cont < 128 || cont > 191 { return false }
+            j = j + 1
+        }
+        i = i + need + 1
+    }
+    true
+}
+
+// True when the text is valid UTF-8 with no NUL byte.
+pub fn valid_text(s: str) -> bool {
+    let bytes: Vec<u8> = std.bytes.of_str(s)
+    valid_utf8_bytes(bytes)
+}
+
+priv fn text_error(s: str, what: str) -> str {
+    if s.len() > max_text_bytes() {
+        return "${what} exceeds ${max_text_bytes()} bytes"
+    }
+    if !valid_text(s) {
+        return "${what} contains a NUL byte or invalid UTF-8"
+    }
+    ""
+}
+
+// Validate one bound value: text/blob size, NUL and UTF-8 in text, and
+// finite floats (the driver would otherwise store NaN as NULL, silently
+// changing the type). Blobs may contain any bytes, NUL included.
+pub fn Value.validate(v: Value) -> Result<Value, str> {
+    match v {
+        .Text(s) => {
+            let err = text_error(s, "text parameter")
+            if !err.is_empty() { return .Err(err) }
+        },
+        .Blob(xs) => {
+            if xs.len() > max_blob_bytes() {
+                return .Err("blob parameter exceeds ${max_blob_bytes()} bytes")
+            }
+        },
+        .Float(f) => {
+            let big: f64 = 1.0e308
+            if f != f || f > big || f < -big {
+                return .Err("float parameter must be finite")
+            }
+        },
+        _ => {},
+    }
+    .Ok(v.clone())
+}
+
+priv fn values_error(vals: Vec<Value>) -> str {
+    for v in vals {
+        let checked = v.validate()
+        if checked is .Err(m) { return m.clone() }
+    }
+    ""
+}
+
 // ---------- identifiers & operators (allow-lists) ----------
 
-fn ident_part_ok(s: str) -> bool {
-    if s.is_empty() { return false }
+priv fn ident_part_ok(s: str) -> bool {
+    if s.is_empty() || s.len() > max_identifier_bytes() { return false }
+    // The sqlite_ prefix is reserved by the database itself.
+    if s.len() >= 7 {
+        let prefix = "sqlite_"
+        let k: u64 = 0
+        let reserved = true
+        loop {
+            if k >= 7 { break }
+            let b = s.byte(k)
+            let folded = if b >= 65 && b <= 90 { b + 32 } else { b }
+            if folded != prefix.byte(k) { reserved = false }
+            k = k + 1
+        }
+        if reserved { return false }
+    }
     let i: u64 = 0
     loop {
         if i >= s.len() { break }
@@ -119,27 +263,29 @@ fn ident_part_ok(s: str) -> bool {
     true
 }
 
-// Accepts "name" or "table.name" (each part [A-Za-z_][A-Za-z0-9_]*).
+// A single identifier: [A-Za-z_][A-Za-z0-9_]*, at most 64 bytes, never
+// the reserved sqlite_ prefix. Table names, column definitions, index
+// names and aliases must be single identifiers; a dotted name there
+// would reach into another attached database or schema.
 pub fn valid_identifier(name: str) -> bool {
-    let parts = name.split(".")
-    if parts.len() == 0 || parts.len() > 2 { return false }
-    for p in parts { if !ident_part_ok(p) { return false } }
-    true
+    ident_part_ok(name)
 }
 
-// Like valid_identifier, plus "*" and "table.*" for select lists.
+// A column reference: "name", "table.name", "*" or "table.*", each part
+// a single identifier as above. Only select lists, WHERE/GROUP/ORDER
+// columns and join sides accept this form.
 pub fn valid_column_ref(name: str) -> bool {
     if name == "*" { return true }
     if name.ends_with(".*") { return ident_part_ok(name[0..name.len() - 2]) }
-    valid_identifier(name)
+    let parts = name.split(".")
+    if parts.len() == 1 { return ident_part_ok(parts[0]) }
+    if parts.len() == 2 { return ident_part_ok(parts[0]) && ident_part_ok(parts[1]) }
+    false
 }
 
 pub fn quote_identifier(name: str) -> Result<str, str> {
     if !valid_identifier(name) { return .Err("invalid identifier: ${name}") }
-    let parts = name.split(".")
-    let out = Vec.new<str>()
-    for p in parts { out.push("\"${p}\"") }
-    .Ok(std.text.join(out, "."))
+    .Ok("\"${name}\"")
 }
 
 pub fn quote_column_ref(name: str) -> Result<str, str> {
@@ -148,6 +294,10 @@ pub fn quote_column_ref(name: str) -> Result<str, str> {
         let t = name[0..name.len() - 2]
         if !ident_part_ok(t) { return .Err("invalid identifier: ${name}") }
         return .Ok("\"${t}\".*")
+    }
+    let parts = name.split(".")
+    if parts.len() == 2 && ident_part_ok(parts[0]) && ident_part_ok(parts[1]) {
+        return .Ok("\"${parts[0]}\".\"${parts[1]}\"")
     }
     quote_identifier(name)
 }
@@ -159,7 +309,7 @@ pub fn valid_operator(op: str) -> bool {
     false
 }
 
-fn placeholders(n: u64) -> str {
+priv fn placeholders(n: u64) -> str {
     let parts = Vec.new<str>()
     let i: u64 = 0
     loop {
@@ -170,24 +320,30 @@ fn placeholders(n: u64) -> str {
     std.text.join(parts, ", ")
 }
 
-fn ok_str(r: Result<str, str>, fallback: str) -> str {
+priv fn ok_str(r: Result<str, str>, fallback: str) -> str {
     match r { .Ok(v) => v.clone(), .Err(_) => fallback.clone() }
 }
 
-fn ok_query(r: Result<Query, str>) -> Query {
-    match r { .Ok(v) => v.clone(), .Err(_) => Query.new("", Vec.new<Value>()) }
+priv fn ok_query(r: Result<Query, str>) -> Query {
+    match r { .Ok(v) => v.clone(), .Err(_) => query_make("", Vec.new<Value>()) }
 }
 
 // ---------- query ----------
 
 pub struct Query {
-    sql: str
-    params: Vec<Value>
+    priv sql: str
+    priv params: Vec<Value>
 }
 
-pub fn Query.new(sql: str, params: Vec<Value>) -> Query {
+// Package-private constructor. Builders in this package are the only
+// callers; code outside the package cannot create a Query from SQL text.
+priv fn query_make(sql: str, params: Vec<Value>) -> Query {
     Query { sql: sql.clone(), params: params.clone() }
 }
+
+// Read-only views of a built query, for logging and tests.
+pub fn Query.sql(q: Query) -> str { q.sql.clone() }
+pub fn Query.params(q: Query) -> Vec<Value> { q.params.clone() }
 
 pub fn Query.placeholder_count(q: Query) -> u64 {
     let n: u64 = 0
@@ -200,12 +356,26 @@ pub fn Query.placeholder_count(q: Query) -> u64 {
     n
 }
 
-// A query is well-formed when every "?" has exactly one bound value.
+// A query is well-formed when the SQL text is bounded, NUL-free valid
+// UTF-8, every "?" has exactly one bound value, the parameter count is
+// inside the database limit, and every value passes Value.validate.
 pub fn Query.validate(q: Query) -> Result<Query, str> {
+    if q.sql.is_empty() { return .Err("empty SQL statement") }
+    if q.sql.len() > max_sql_bytes() {
+        return .Err("SQL text exceeds ${max_sql_bytes()} bytes")
+    }
+    if !valid_text(q.sql) {
+        return .Err("SQL text contains a NUL byte or invalid UTF-8")
+    }
+    if q.params.len() > max_params() {
+        return .Err("parameter count ${q.params.len()} exceeds ${max_params()}")
+    }
     let marks = q.placeholder_count()
     if marks != q.params.len() {
         return .Err("placeholder count ${marks} does not match ${q.params.len()} params")
     }
+    let err = values_error(q.params)
+    if !err.is_empty() { return .Err(err) }
     .Ok(q.clone())
 }
 
@@ -229,8 +399,8 @@ pub fn Query.debug(q: Query) -> str {
 // ---------- rows ----------
 
 pub struct Row {
-    columns: Vec<str>
-    values: Vec<Value>
+    priv columns: Vec<str>
+    priv values: Vec<Value>
 }
 
 pub fn Row.new(columns: Vec<str>, values: Vec<Value>) -> Row {
@@ -238,6 +408,29 @@ pub fn Row.new(columns: Vec<str>, values: Vec<Value>) -> Row {
 }
 
 pub fn Row.len(r: Row) -> u64 { r.columns.len() }
+pub fn Row.columns(r: Row) -> Vec<str> { r.columns.clone() }
+pub fn Row.values(r: Row) -> Vec<Value> { r.values.clone() }
+
+// A row is well-formed when column and value counts agree, counts are
+// bounded, column names are NUL-free valid UTF-8, and every value
+// passes Value.validate. The recording driver checks queued rows with
+// this before returning them.
+pub fn Row.validate(r: Row) -> Result<Row, str> {
+    if r.columns.len() != r.values.len() {
+        return .Err("row has ${r.columns.len()} columns for ${r.values.len()} values")
+    }
+    if r.columns.len() > max_columns() {
+        return .Err("row column count ${r.columns.len()} exceeds ${max_columns()}")
+    }
+    for name in r.columns {
+        let err = text_error(name, "column name")
+        if !err.is_empty() { return .Err(err) }
+        if name.is_empty() { return .Err("column name is empty") }
+    }
+    let err = values_error(r.values)
+    if !err.is_empty() { return .Err(err) }
+    .Ok(r.clone())
+}
 pub fn Row.has(r: Row, name: str) -> bool { r.get_opt(name).is_some() }
 
 pub fn Row.get_opt(r: Row, name: str) -> Option<Value> {
@@ -263,14 +456,14 @@ pub fn Row.boolean(r: Row, name: str) -> Option<bool> { r.get(name).as_bool() }
 
 // ---------- WHERE clause accumulator (shared by select/update/delete) ----------
 
-pub struct Where {
-    connectors: Vec<str>
-    fragments: Vec<str>
-    params: Vec<Value>
-    error: str
+priv struct Where {
+    priv connectors: Vec<str>
+    priv fragments: Vec<str>
+    priv params: Vec<Value>
+    priv error: str
 }
 
-pub fn Where.new() -> Where {
+priv fn Where.new() -> Where {
     Where {
         connectors: Vec.new<str>(),
         fragments: Vec.new<str>(),
@@ -279,41 +472,76 @@ pub fn Where.new() -> Where {
     }
 }
 
-pub fn Where.is_empty(w: Where) -> bool { w.fragments.is_empty() }
+priv fn Where.is_empty(w: Where) -> bool { w.fragments.is_empty() }
 
-fn Where.fail(mut w: Where, msg: str) {
+priv fn Where.fail(mut w: Where, msg: str) {
     if w.error.is_empty() { w.error = msg.clone() }
 }
 
-fn Where.push(mut w: Where, connector: str, fragment: str, vals: Vec<Value>) {
+priv fn Where.push(mut w: Where, connector: str, fragment: str, vals: Vec<Value>) {
     w.connectors.push(connector.clone())
     w.fragments.push(fragment.clone())
     for v in vals { w.params.push(v.clone()) }
 }
 
-pub fn Where.add_op(mut w: Where, connector: str, column: str, op: str, value: Value) {
+priv fn Where.add_op(mut w: Where, connector: str, column: str, op: str, value: Value) {
     if connector != "AND" && connector != "OR" { w.fail("invalid connector: ${connector}"); return }
     if !valid_operator(op) { w.fail("invalid operator: ${op}"); return }
-    let col = match quote_identifier(column) { .Ok(c) => c, .Err(m) => { w.fail(m); return } }
+    let col = match quote_column_ref(column) { .Ok(c) => c, .Err(m) => { w.fail(m); return } }
+    if column == "*" || column.ends_with(".*") {
+        w.fail("invalid identifier: ${column}")
+        return
+    }
     if value is .Null && (op == "IS" || op == "IS NOT") {
         w.push(connector, "${col} ${op} NULL", Vec.new<Value>())
         return
     }
+    if value is .Null {
+        w.fail("NULL only compares with IS / IS NOT; use where_null / where_not_null")
+        return
+    }
+    if (op == "IS" || op == "IS NOT") && !(value is .Null) {
+        w.fail("IS / IS NOT only compare against NULL")
+        return
+    }
+    if (op == "LIKE" || op == "NOT LIKE") && !(value is .Text(_)) {
+        w.fail("LIKE pattern must be text")
+        return
+    }
+    let checked = value.validate()
+    if checked is .Err(m) { w.fail(m); return }
     let vals = Vec.new<Value>()
     vals.push(value.clone())
     w.push(connector, "${col} ${op} ?", vals)
 }
 
-pub fn Where.add_eq(mut w: Where, connector: str, column: str, value: Value) {
+priv fn Where.add_eq(mut w: Where, connector: str, column: str, value: Value) {
     w.add_op(connector, column, "=", value)
 }
 
-pub fn Where.add_null(mut w: Where, connector: str, column: str, negated: bool) {
+priv fn Where.add_null(mut w: Where, connector: str, column: str, negated: bool) {
     w.add_op(connector, column, if negated { "IS NOT" } else { "IS" }, .Null)
 }
 
-pub fn Where.add_in(mut w: Where, connector: str, column: str, values: Vec<Value>, negated: bool) {
-    let col = match quote_identifier(column) { .Ok(c) => c, .Err(m) => { w.fail(m); return } }
+priv fn Where.add_in(mut w: Where, connector: str, column: str, values: Vec<Value>, negated: bool) {
+    if connector != "AND" && connector != "OR" { w.fail("invalid connector: ${connector}"); return }
+    if values.len() > max_in_values() {
+        w.fail("IN list of ${values.len()} values exceeds ${max_in_values()}")
+        return
+    }
+    for v in values {
+        if v is .Null {
+            w.fail("IN list must not contain NULL")
+            return
+        }
+    }
+    let err = values_error(values)
+    if !err.is_empty() { w.fail(err); return }
+    let col = match quote_column_ref(column) { .Ok(c) => c, .Err(m) => { w.fail(m); return } }
+    if column == "*" || column.ends_with(".*") {
+        w.fail("invalid identifier: ${column}")
+        return
+    }
     if values.is_empty() {
         // IN () is a syntax error in SQLite; empty set matches nothing
         // (or everything, when negated) without binding any value.
@@ -324,22 +552,36 @@ pub fn Where.add_in(mut w: Where, connector: str, column: str, values: Vec<Value
     w.push(connector, "${col} ${kw} (${placeholders(values.len())})", values)
 }
 
-pub fn Where.add_between(mut w: Where, connector: str, column: str, lo: Value, hi: Value) {
-    let col = match quote_identifier(column) { .Ok(c) => c, .Err(m) => { w.fail(m); return } }
+priv fn Where.add_between(mut w: Where, connector: str, column: str, lo: Value, hi: Value) {
+    if connector != "AND" && connector != "OR" { w.fail("invalid connector: ${connector}"); return }
+    if lo is .Null || hi is .Null {
+        w.fail("BETWEEN bounds must not be NULL")
+        return
+    }
+    let bounds = Vec.new<Value>()
+    bounds.push(lo.clone())
+    bounds.push(hi.clone())
+    let err = values_error(bounds)
+    if !err.is_empty() { w.fail(err); return }
+    let col = match quote_column_ref(column) { .Ok(c) => c, .Err(m) => { w.fail(m); return } }
+    if column == "*" || column.ends_with(".*") {
+        w.fail("invalid identifier: ${column}")
+        return
+    }
     let vals = Vec.new<Value>()
     vals.push(lo.clone())
     vals.push(hi.clone())
     w.push(connector, "${col} BETWEEN ? AND ?", vals)
 }
 
-pub fn Where.add_like(mut w: Where, connector: str, column: str, pattern: str) {
+priv fn Where.add_like(mut w: Where, connector: str, column: str, pattern: str) {
     w.add_op(connector, column, "LIKE", .Text(pattern.clone()))
 }
 
 // Raw fragments are deliberately not offered: every condition goes through
 // the allow-listed builders above so no caller text reaches the SQL.
 
-pub fn Where.sql(w: Where) -> str {
+priv fn Where.sql(w: Where) -> str {
     if w.fragments.is_empty() { return "" }
     let out = " WHERE ".clone()
     let i: u64 = 0
@@ -352,21 +594,26 @@ pub fn Where.sql(w: Where) -> str {
     out
 }
 
+priv fn name_seen(names: Vec<str>, name: str) -> bool {
+    for n in names { if n == name { return true } }
+    false
+}
+
 // ---------- SELECT ----------
 
 pub struct Select {
-    table: str
-    columns: Vec<str>
-    distinct_flag: bool
-    joins: Vec<str>
-    wheres: Where
-    groups: Vec<str>
-    having_fragment: str
-    having_params: Vec<Value>
-    orders: Vec<str>
-    limit_n: Option<u64>
-    offset_n: Option<u64>
-    error: str
+    priv table: str
+    priv columns: Vec<str>
+    priv distinct_flag: bool
+    priv joins: Vec<str>
+    priv wheres: Where
+    priv groups: Vec<str>
+    priv having_fragment: str
+    priv having_params: Vec<Value>
+    priv orders: Vec<str>
+    priv limit_n: Option<u64>
+    priv offset_n: Option<u64>
+    priv error: str
 }
 
 pub fn select(table: str) -> Select {
@@ -387,13 +634,16 @@ pub fn select(table: str) -> Select {
     }
 }
 
-fn Select.fail(move s: Select, msg: str) -> Select {
+priv fn Select.fail(move s: Select, msg: str) -> Select {
     if s.error.is_empty() { s.error = msg.clone() }
     s
 }
 
 pub fn Select.column(move s: Select, name: str) -> Select {
     if !valid_column_ref(name) { return s.fail("invalid identifier: ${name}") }
+    if s.columns.len() >= max_columns() {
+        return s.fail("select list exceeds ${max_columns()} columns")
+    }
     s.columns.push(name.clone())
     s
 }
@@ -412,15 +662,23 @@ pub fn Select.aggregate(move s: Select, func: str, column: str, alias: str) -> S
     if !ok { return s.fail("invalid aggregate: ${func}") }
     if !valid_column_ref(column) { return s.fail("invalid identifier: ${column}") }
     if !valid_identifier(alias) { return s.fail("invalid identifier: ${alias}") }
+    if column.ends_with(".*") { return s.fail("invalid identifier: ${column}") }
+    if s.columns.len() >= max_columns() {
+        return s.fail("select list exceeds ${max_columns()} columns")
+    }
     let col = match quote_column_ref(column) { .Ok(c) => c, .Err(m) => return s.fail(m) }
     s.columns.push("${func}(${col}) AS \"${alias}\"")
     s
 }
 
-fn Select.add_join(move s: Select, kind: str, table: str, left: str, right: str) -> Select {
+priv fn Select.add_join(move s: Select, kind: str, table: str, left: str, right: str) -> Select {
+    if s.joins.len() >= 32 { return s.fail("join count exceeds 32") }
+    if left == "*" || left.ends_with(".*") || right == "*" || right.ends_with(".*") {
+        return s.fail("invalid join column")
+    }
     let t = match quote_identifier(table) { .Ok(c) => c, .Err(m) => return s.fail(m) }
-    let l = match quote_identifier(left) { .Ok(c) => c, .Err(m) => return s.fail(m) }
-    let r = match quote_identifier(right) { .Ok(c) => c, .Err(m) => return s.fail(m) }
+    let l = match quote_column_ref(left) { .Ok(c) => c, .Err(m) => return s.fail(m) }
+    let r = match quote_column_ref(right) { .Ok(c) => c, .Err(m) => return s.fail(m) }
     s.joins.push(" ${kind} JOIN ${t} ON ${l} = ${r}")
     s
 }
@@ -465,7 +723,10 @@ pub fn Select.where_like(move s: Select, column: str, pattern: str) -> Select {
 }
 
 pub fn Select.group_by(move s: Select, column: str) -> Select {
-    if !valid_identifier(column) { return s.fail("invalid identifier: ${column}") }
+    if !valid_column_ref(column) || column == "*" || column.ends_with(".*") {
+        return s.fail("invalid identifier: ${column}")
+    }
+    if s.groups.len() >= 32 { return s.fail("group by count exceeds 32") }
     s.groups.push(column.clone())
     s
 }
@@ -475,6 +736,7 @@ pub fn Select.having_count(move s: Select, op: str, n: i64) -> Select {
     if !valid_operator(op) || op == "LIKE" || op == "NOT LIKE" || op == "IS" || op == "IS NOT" {
         return s.fail("invalid operator: ${op}")
     }
+    if n < 0 { return s.fail("having count must be >= 0") }
     s.having_fragment = " HAVING COUNT(*) ${op} ?"
     s.having_params = Vec.new<Value>()
     s.having_params.push(.Int(n))
@@ -486,23 +748,45 @@ pub fn Select.order_by(move s: Select, column: str, direction: str) -> Select {
         else if direction == "desc" || direction == "DESC" { "DESC" }
         else { "" }
     if dir.is_empty() { return s.fail("invalid sort direction: ${direction}") }
-    let col = match quote_identifier(column) { .Ok(c) => c, .Err(m) => return s.fail(m) }
+    if column == "*" || column.ends_with(".*") {
+        return s.fail("invalid identifier: ${column}")
+    }
+    if s.orders.len() >= 32 { return s.fail("order by count exceeds 32") }
+    let col = match quote_column_ref(column) { .Ok(c) => c, .Err(m) => return s.fail(m) }
     s.orders.push("${col} ${dir}")
     s
 }
 
-pub fn Select.limit(move s: Select, n: u64) -> Select { s.limit_n = .Some(n); s }
-pub fn Select.offset(move s: Select, n: u64) -> Select { s.offset_n = .Some(n); s }
+pub fn Select.limit(move s: Select, n: u64) -> Select {
+    if n == 0 || n > max_limit() {
+        return s.fail("limit must be between 1 and ${max_limit()}")
+    }
+    s.limit_n = .Some(n)
+    s
+}
 
-// page is 1-based.
+pub fn Select.offset(move s: Select, n: u64) -> Select {
+    if n > max_offset() {
+        return s.fail("offset must be at most ${max_offset()}")
+    }
+    s.offset_n = .Some(n)
+    s
+}
+
+// page is 1-based; both page and page size are capped, so the offset
+// product cannot overflow and a single page stays bounded.
 pub fn Select.paginate(move s: Select, page: u64, per_page: u64) -> Select {
     if page == 0 || per_page == 0 { return s.fail("page and per_page must be >= 1") }
+    if page > max_page() { return s.fail("page must be at most ${max_page()}") }
+    if per_page > max_page_size() {
+        return s.fail("per_page must be at most ${max_page_size()}")
+    }
     s.limit_n = .Some(per_page)
     s.offset_n = .Some((page - 1) * per_page)
     s
 }
 
-fn Select.column_sql(s: Select) -> str {
+priv fn Select.column_sql(s: Select) -> str {
     if s.columns.is_empty() { return "*" }
     let out = Vec.new<str>()
     for c in s.columns {
@@ -514,7 +798,7 @@ fn Select.column_sql(s: Select) -> str {
     std.text.join(out, ", ")
 }
 
-fn Select.base_sql(s: Select, cols: str) -> str {
+priv fn Select.base_sql(s: Select, cols: str) -> str {
     let table = ok_str(quote_identifier(s.table), s.table)
     let distinct = if s.distinct_flag { "DISTINCT " } else { "" }
     let sql = "SELECT ${distinct}${cols} FROM ${table}".clone()
@@ -522,14 +806,14 @@ fn Select.base_sql(s: Select, cols: str) -> str {
     sql.push(s.wheres.sql())
     if !s.groups.is_empty() {
         let gs = Vec.new<str>()
-        for g in s.groups { gs.push(ok_str(quote_identifier(g), g)) }
+        for g in s.groups { gs.push(ok_str(quote_column_ref(g), g)) }
         sql.push(" GROUP BY ${std.text.join(gs, ", ")}")
     }
     sql.push(s.having_fragment)
     sql
 }
 
-fn Select.first_error(s: Select) -> str {
+priv fn Select.first_error(s: Select) -> str {
     if !s.error.is_empty() { return s.error.clone() }
     s.wheres.error.clone()
 }
@@ -557,7 +841,7 @@ pub fn Select.build(s: Select) -> Result<Query, str> {
         },
         (.None, .None) => {},
     }
-    Query.new(sql, params).validate()
+    query_make(sql, params).validate()
 }
 
 pub fn Select.count_query(s: Select) -> Result<Query, str> {
@@ -565,7 +849,7 @@ pub fn Select.count_query(s: Select) -> Result<Query, str> {
     if !err.is_empty() { return .Err(err) }
     let params = s.wheres.params.clone()
     for p in s.having_params { params.push(p.clone()) }
-    Query.new(s.base_sql("COUNT(*) AS \"count\""), params).validate()
+    query_make(s.base_sql("COUNT(*) AS \"count\""), params).validate()
 }
 
 pub fn Select.exists_query(s: Select) -> Result<Query, str> {
@@ -576,20 +860,20 @@ pub fn Select.exists_query(s: Select) -> Result<Query, str> {
     let params = s.wheres.params.clone()
     for p in s.having_params { params.push(p.clone()) }
     params.push(.Int(1))
-    Query.new(sql, params).validate()
+    query_make(sql, params).validate()
 }
 
 // ---------- INSERT ----------
 
 pub struct Insert {
-    table: str
-    columns: Vec<str>
-    rows: Vec<Vec<Value>>
-    conflict: str
-    conflict_columns: Vec<str>
-    update_columns: Vec<str>
-    returning: Vec<str>
-    error: str
+    priv table: str
+    priv columns: Vec<str>
+    priv rows: Vec<Vec<Value>>
+    priv conflict: str
+    priv conflict_columns: Vec<str>
+    priv update_columns: Vec<str>
+    priv returning: Vec<str>
+    priv error: str
 }
 
 pub fn insert_into(table: str) -> Insert {
@@ -606,7 +890,7 @@ pub fn insert_into(table: str) -> Insert {
     }
 }
 
-fn Insert.fail(move s: Insert, msg: str) -> Insert {
+priv fn Insert.fail(move s: Insert, msg: str) -> Insert {
     if s.error.is_empty() { s.error = msg.clone() }
     s
 }
@@ -614,6 +898,10 @@ fn Insert.fail(move s: Insert, msg: str) -> Insert {
 pub fn Insert.columns(move s: Insert, names: Vec<str>) -> Insert {
     for n in names {
         if !valid_identifier(n) { return s.fail("invalid identifier: ${n}") }
+        if name_seen(s.columns, n) { return s.fail("duplicate column: ${n}") }
+        if s.columns.len() >= max_columns() {
+            return s.fail("insert column count exceeds ${max_columns()}")
+        }
         s.columns.push(n.clone())
     }
     s
@@ -622,6 +910,12 @@ pub fn Insert.columns(move s: Insert, names: Vec<str>) -> Insert {
 // Single-row convenience: set("name", text("Ana")).set("age", int(7))
 pub fn Insert.set(move s: Insert, column: str, value: Value) -> Insert {
     if !valid_identifier(column) { return s.fail("invalid identifier: ${column}") }
+    if name_seen(s.columns, column) { return s.fail("duplicate column: ${column}") }
+    if s.columns.len() >= max_columns() {
+        return s.fail("insert column count exceeds ${max_columns()}")
+    }
+    let checked = value.validate()
+    if checked is .Err(m) { return s.fail(m) }
     if s.rows.len() > 1 { return s.fail("set() is for single-row inserts; use add_row()") }
     if s.rows.is_empty() { s.rows.push(Vec.new<Value>()) }
     s.columns.push(column.clone())
@@ -630,6 +924,9 @@ pub fn Insert.set(move s: Insert, column: str, value: Value) -> Insert {
 }
 
 pub fn Insert.add_row(move s: Insert, values: Vec<Value>) -> Insert {
+    if s.rows.len() >= 10000 { return s.fail("insert row count exceeds 10000") }
+    let err = values_error(values)
+    if !err.is_empty() { return s.fail(err) }
     s.rows.push(values.clone())
     s
 }
@@ -638,6 +935,7 @@ pub fn Insert.or_ignore(move s: Insert) -> Insert { s.conflict = "OR IGNORE"; s 
 pub fn Insert.or_replace(move s: Insert) -> Insert { s.conflict = "OR REPLACE"; s }
 
 pub fn Insert.on_conflict_do_nothing(move s: Insert, conflict_columns: Vec<str>) -> Insert {
+    if conflict_columns.is_empty() { return s.fail("conflict target has no columns") }
     for c in conflict_columns {
         if !valid_identifier(c) { return s.fail("invalid identifier: ${c}") }
     }
@@ -647,6 +945,8 @@ pub fn Insert.on_conflict_do_nothing(move s: Insert, conflict_columns: Vec<str>)
 }
 
 pub fn Insert.on_conflict_do_update(move s: Insert, conflict_columns: Vec<str>, update_columns: Vec<str>) -> Insert {
+    if conflict_columns.is_empty() { return s.fail("conflict target has no columns") }
+    if update_columns.is_empty() { return s.fail("upsert has no update columns") }
     for c in conflict_columns {
         if !valid_identifier(c) { return s.fail("invalid identifier: ${c}") }
     }
@@ -661,13 +961,17 @@ pub fn Insert.on_conflict_do_update(move s: Insert, conflict_columns: Vec<str>, 
 
 pub fn Insert.returning(move s: Insert, names: Vec<str>) -> Insert {
     for n in names {
-        if !valid_column_ref(n) { return s.fail("invalid identifier: ${n}") }
+        if n != "*" && !valid_identifier(n) { return s.fail("invalid identifier: ${n}") }
+        if name_seen(s.returning, n) { return s.fail("duplicate returning column: ${n}") }
+        if s.returning.len() >= max_columns() {
+            return s.fail("returning column count exceeds ${max_columns()}")
+        }
         s.returning.push(n.clone())
     }
     s
 }
 
-fn quoted_list(names: Vec<str>) -> str {
+priv fn quoted_list(names: Vec<str>) -> str {
     let out = Vec.new<str>()
     for n in names { out.push(ok_str(quote_column_ref(n), n)) }
     std.text.join(out, ", ")
@@ -692,6 +996,16 @@ pub fn Insert.build(s: Insert) -> Result<Query, str> {
         for v in row { params.push(v.clone()) }
     }
     sql.push(std.text.join(groups, ", "))
+    for c in s.conflict_columns {
+        if !name_seen(s.columns, c) {
+            return .Err("conflict column ${c} is not an insert column")
+        }
+    }
+    for c in s.update_columns {
+        if !name_seen(s.columns, c) {
+            return .Err("upsert update column ${c} is not an insert column")
+        }
+    }
     if s.conflict == "DO_NOTHING" {
         sql.push(" ON CONFLICT (${quoted_list(s.conflict_columns)}) DO NOTHING")
     }
@@ -704,19 +1018,19 @@ pub fn Insert.build(s: Insert) -> Result<Query, str> {
         sql.push(" ON CONFLICT (${quoted_list(s.conflict_columns)}) DO UPDATE SET ${std.text.join(sets, ", ")}")
     }
     if !s.returning.is_empty() { sql.push(" RETURNING ${quoted_list(s.returning)}") }
-    Query.new(sql, params).validate()
+    query_make(sql, params).validate()
 }
 
 // ---------- UPDATE ----------
 
 pub struct Update {
-    table: str
-    set_columns: Vec<str>
-    set_values: Vec<Value>
-    wheres: Where
-    returning: Vec<str>
-    allow_all: bool
-    error: str
+    priv table: str
+    priv set_columns: Vec<str>
+    priv set_values: Vec<Value>
+    priv wheres: Where
+    priv returning: Vec<str>
+    priv allow_all: bool
+    priv error: str
 }
 
 pub fn update_table(table: str) -> Update {
@@ -732,13 +1046,19 @@ pub fn update_table(table: str) -> Update {
     }
 }
 
-fn Update.fail(move s: Update, msg: str) -> Update {
+priv fn Update.fail(move s: Update, msg: str) -> Update {
     if s.error.is_empty() { s.error = msg.clone() }
     s
 }
 
 pub fn Update.set(move s: Update, column: str, value: Value) -> Update {
     if !valid_identifier(column) { return s.fail("invalid identifier: ${column}") }
+    if name_seen(s.set_columns, column) { return s.fail("duplicate column: ${column}") }
+    if s.set_columns.len() >= max_columns() {
+        return s.fail("update column count exceeds ${max_columns()}")
+    }
+    let checked = value.validate()
+    if checked is .Err(m) { return s.fail(m) }
     s.set_columns.push(column.clone())
     s.set_values.push(value.clone())
     s
@@ -762,7 +1082,11 @@ pub fn Update.allow_all_rows(move s: Update) -> Update { s.allow_all = true; s }
 
 pub fn Update.returning(move s: Update, names: Vec<str>) -> Update {
     for n in names {
-        if !valid_column_ref(n) { return s.fail("invalid identifier: ${n}") }
+        if n != "*" && !valid_identifier(n) { return s.fail("invalid identifier: ${n}") }
+        if name_seen(s.returning, n) { return s.fail("duplicate returning column: ${n}") }
+        if s.returning.len() >= max_columns() {
+            return s.fail("returning column count exceeds ${max_columns()}")
+        }
         s.returning.push(n.clone())
     }
     s
@@ -783,17 +1107,17 @@ pub fn Update.build(s: Update) -> Result<Query, str> {
     let params = s.set_values.clone()
     for p in s.wheres.params { params.push(p.clone()) }
     if !s.returning.is_empty() { sql.push(" RETURNING ${quoted_list(s.returning)}") }
-    Query.new(sql, params).validate()
+    query_make(sql, params).validate()
 }
 
 // ---------- DELETE ----------
 
 pub struct Delete {
-    table: str
-    wheres: Where
-    returning: Vec<str>
-    allow_all: bool
-    error: str
+    priv table: str
+    priv wheres: Where
+    priv returning: Vec<str>
+    priv allow_all: bool
+    priv error: str
 }
 
 pub fn delete_from(table: str) -> Delete {
@@ -807,7 +1131,7 @@ pub fn delete_from(table: str) -> Delete {
     }
 }
 
-fn Delete.fail(move s: Delete, msg: str) -> Delete {
+priv fn Delete.fail(move s: Delete, msg: str) -> Delete {
     if s.error.is_empty() { s.error = msg.clone() }
     s
 }
@@ -828,7 +1152,11 @@ pub fn Delete.allow_all_rows(move s: Delete) -> Delete { s.allow_all = true; s }
 
 pub fn Delete.returning(move s: Delete, names: Vec<str>) -> Delete {
     for n in names {
-        if !valid_column_ref(n) { return s.fail("invalid identifier: ${n}") }
+        if n != "*" && !valid_identifier(n) { return s.fail("invalid identifier: ${n}") }
+        if name_seen(s.returning, n) { return s.fail("duplicate returning column: ${n}") }
+        if s.returning.len() >= max_columns() {
+            return s.fail("returning column count exceeds ${max_columns()}")
+        }
         s.returning.push(n.clone())
     }
     s
@@ -844,5 +1172,5 @@ pub fn Delete.build(s: Delete) -> Result<Query, str> {
     let sql = "DELETE FROM ${table}".clone()
     sql.push(s.wheres.sql())
     if !s.returning.is_empty() { sql.push(" RETURNING ${quoted_list(s.returning)}") }
-    Query.new(sql, s.wheres.params.clone()).validate()
+    query_make(sql, s.wheres.params.clone()).validate()
 }

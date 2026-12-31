@@ -9,12 +9,12 @@ namespace bloodstack_orm
 // primary key is never fillable.
 
 pub struct Model {
-    table: str
-    primary_key: str
-    columns: Vec<str>
-    fillable: Vec<str>
-    timestamps: bool
-    error: str
+    priv table: str
+    priv primary_key: str
+    priv columns: Vec<str>
+    priv fillable: Vec<str>
+    priv timestamps: bool
+    priv error: str
 }
 
 pub fn Model.new(table: str, primary_key: str) -> Model {
@@ -31,13 +31,19 @@ pub fn Model.new(table: str, primary_key: str) -> Model {
     }
 }
 
-fn Model.fail(move m: Model, msg: str) -> Model {
+priv fn Model.fail(move m: Model, msg: str) -> Model {
     if m.error.is_empty() { m.error = msg.clone() }
     m
 }
 
 pub fn Model.column(move m: Model, name: str, fillable: bool) -> Model {
     if !valid_identifier(name) { return m.fail("invalid identifier: ${name}") }
+    if m.has_column(name) && name != m.primary_key {
+        return m.fail("duplicate column: ${name}")
+    }
+    if m.columns.len() >= max_columns() {
+        return m.fail("model column count exceeds ${max_columns()}")
+    }
     m.columns.push(name.clone())
     if fillable && name != m.primary_key { m.fillable.push(name.clone()) }
     m
@@ -62,7 +68,7 @@ pub fn Model.is_fillable(m: Model, name: str) -> bool {
     false
 }
 
-fn Model.has_column(m: Model, name: str) -> bool {
+priv fn Model.has_column(m: Model, name: str) -> bool {
     if name == m.primary_key { return true }
     for c in m.columns { if c == name { return true } }
     false
@@ -71,9 +77,9 @@ fn Model.has_column(m: Model, name: str) -> bool {
 // ---------- records ----------
 
 pub struct Record {
-    values: Map<str, Value>
-    dirty: Vec<str>
-    persisted: bool
+    priv values: Map<str, Value>
+    priv dirty: Vec<str>
+    priv persisted: bool
 }
 
 pub fn Model.new_record(m: Model) -> Record {
@@ -109,6 +115,7 @@ pub fn Record.set(mut r: Record, name: str, value: Value) {
 // Guarded mass assignment: non-fillable keys are silently ignored.
 // Returns how many values were accepted.
 pub fn Model.fill(m: Model, mut r: Record, values: Map<str, Value>) -> u64 {
+    if values.keys_view().len() > max_columns() { return 0 }
     let accepted: u64 = 0
     for k in values.keys_view() {
         if m.is_fillable(k) {
@@ -134,7 +141,7 @@ pub fn Model.hydrate(m: Model, row: Row) -> Record {
 
 // ---------- model queries ----------
 
-fn Model.base_select(m: Model) -> Select {
+priv fn Model.base_select(m: Model) -> Select {
     let q = select(m.table)
     if m.error.is_empty() { q.error = "" } else { q.error = m.error.clone() }
     q = q.column(m.primary_key)
@@ -147,6 +154,7 @@ fn Model.base_select(m: Model) -> Select {
 pub fn Model.all_query(m: Model) -> Select { m.base_select() }
 
 pub fn Model.find_query(m: Model, id: Value) -> Result<Query, str> {
+    if id is .Null { return .Err("primary key value must not be NULL") }
     m.base_select().where_eq(m.primary_key, id).limit(1).build()
 }
 
@@ -188,7 +196,9 @@ pub fn Model.update_query(m: Model, r: Record) -> Result<Query, str> {
     let wrote: u64 = 0
     for c in r.dirty {
         if c == m.primary_key { continue }
-        if !m.has_column(c) { continue }
+        if !m.has_column(c) {
+            return .Err("record for ${m.table} has unknown column ${c}")
+        }
         q = q.set(c, r.get(c))
         wrote = wrote + 1
     }
@@ -217,8 +227,14 @@ pub fn Model.find(m: Model, mut conn: Connection, id: Value) -> Result<Option<Re
     }
 }
 
+// Bounded: at most max_limit() records. Use all_limited() for a
+// smaller page, or all_query() with paginate() for paging.
 pub fn Model.all(m: Model, mut conn: Connection) -> Result<Vec<Record>, str> needs { Sqlite } {
-    let q = m.all_query().build()
+    m.all_limited(mut conn, max_limit())
+}
+
+pub fn Model.all_limited(m: Model, mut conn: Connection, limit: u64) -> Result<Vec<Record>, str> needs { Sqlite } {
+    let q = m.all_query().limit(limit).build()
     if q is .Err(msg) { return .Err(msg.clone()) }
     let rows = conn.query(ok_query(q))
     match rows {
@@ -271,18 +287,18 @@ pub fn Model.destroy(m: Model, mut conn: Connection, mut r: Record) -> Result<Ex
 // ---------- relations ----------
 
 pub struct Relation {
-    kind: str
-    from_table: str
-    to_table: str
-    foreign_key: str
-    local_key: str
-    pivot_table: str
-    pivot_foreign_key: str
-    pivot_related_key: str
-    error: str
+    priv kind: str
+    priv from_table: str
+    priv to_table: str
+    priv foreign_key: str
+    priv local_key: str
+    priv pivot_table: str
+    priv pivot_foreign_key: str
+    priv pivot_related_key: str
+    priv error: str
 }
 
-fn relation_of(kind: str, from_table: str, to_table: str, foreign_key: str, local_key: str) -> Relation {
+priv fn relation_of(kind: str, from_table: str, to_table: str, foreign_key: str, local_key: str) -> Relation {
     let err = ""
     for name in [from_table.clone(), to_table.clone(), foreign_key.clone(), local_key.clone()] {
         if !valid_identifier(name) && err.is_empty() { err = "invalid identifier: ${name}" }
@@ -333,8 +349,9 @@ pub fn Relation.kind_name(r: Relation) -> str { r.kind.clone() }
 // value (belongs_to). Always bound as a parameter.
 pub fn Relation.query_for(r: Relation, key: Value) -> Result<Query, str> {
     if !r.error.is_empty() { return .Err(r.error.clone()) }
+    if key is .Null { return .Err("relation key must not be NULL") }
     if r.kind == "has_many" {
-        return select(r.to_table).where_eq(r.foreign_key, key).build()
+        return select(r.to_table).where_eq(r.foreign_key, key).limit(max_limit()).build()
     }
     if r.kind == "has_one" {
         return select(r.to_table).where_eq(r.foreign_key, key).limit(1).build()
@@ -347,6 +364,7 @@ pub fn Relation.query_for(r: Relation, key: Value) -> Result<Query, str> {
             .column("${r.to_table}.*")
             .join(r.pivot_table, "${r.pivot_table}.${r.pivot_related_key}", "${r.to_table}.${r.local_key}")
             .where_eq("${r.pivot_table}.${r.pivot_foreign_key}", key)
+            .limit(max_limit())
             .build()
     }
     .Err("unknown relation kind: ${r.kind}")
@@ -356,11 +374,14 @@ pub fn Relation.query_for(r: Relation, key: Value) -> Result<Query, str> {
 // instead of one query per parent. Pair with group_rows_by().
 pub fn Relation.eager_query(r: Relation, keys: Vec<Value>) -> Result<Query, str> {
     if !r.error.is_empty() { return .Err(r.error.clone()) }
+    for key in keys {
+        if key is .Null { return .Err("relation key must not be NULL") }
+    }
     if r.kind == "has_many" || r.kind == "has_one" {
-        return select(r.to_table).where_in(r.foreign_key, keys).build()
+        return select(r.to_table).where_in(r.foreign_key, keys).limit(max_limit()).build()
     }
     if r.kind == "belongs_to" {
-        return select(r.to_table).where_in(r.local_key, keys).build()
+        return select(r.to_table).where_in(r.local_key, keys).limit(max_limit()).build()
     }
     if r.kind == "many_to_many" {
         return select(r.to_table)
@@ -368,6 +389,7 @@ pub fn Relation.eager_query(r: Relation, keys: Vec<Value>) -> Result<Query, str>
             .column("${r.pivot_table}.${r.pivot_foreign_key}")
             .join(r.pivot_table, "${r.pivot_table}.${r.pivot_related_key}", "${r.to_table}.${r.local_key}")
             .where_in("${r.pivot_table}.${r.pivot_foreign_key}", keys)
+            .limit(max_limit())
             .build()
     }
     .Err("unknown relation kind: ${r.kind}")
@@ -388,6 +410,9 @@ pub fn group_rows_by(rows: Vec<Row>, column: str) -> Map<str, Vec<Row>> {
 
 pub fn Relation.attach_query(r: Relation, local_id: Value, related_id: Value) -> Result<Query, str> {
     if !r.error.is_empty() { return .Err(r.error.clone()) }
+    if local_id is .Null || related_id is .Null {
+        return .Err("relation key must not be NULL")
+    }
     if r.kind != "many_to_many" { return .Err("attach is only for many_to_many relations") }
     insert_into(r.pivot_table)
         .set(r.pivot_foreign_key, local_id)
@@ -397,6 +422,9 @@ pub fn Relation.attach_query(r: Relation, local_id: Value, related_id: Value) ->
 
 pub fn Relation.detach_query(r: Relation, local_id: Value, related_id: Value) -> Result<Query, str> {
     if !r.error.is_empty() { return .Err(r.error.clone()) }
+    if local_id is .Null || related_id is .Null {
+        return .Err("relation key must not be NULL")
+    }
     if r.kind != "many_to_many" { return .Err("detach is only for many_to_many relations") }
     delete_from(r.pivot_table)
         .where_eq(r.pivot_foreign_key, local_id)
