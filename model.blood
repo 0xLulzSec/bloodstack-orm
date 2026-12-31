@@ -1,0 +1,405 @@
+namespace bloodstack_orm
+
+// Model layer: a table definition, records with dirty tracking, and
+// basic relations. Models generate the same parameterized Query values
+// as the query builder and execute them through Connection.
+//
+// Mass assignment is guarded: only fillable columns may be set from an
+// untrusted map (fill()); set() is the explicit, trusted path. The
+// primary key is never fillable.
+
+pub struct Model {
+    table: str
+    primary_key: str
+    columns: Vec<str>
+    fillable: Vec<str>
+    timestamps: bool
+    error: str
+}
+
+pub fn Model.new(table: str, primary_key: str) -> Model {
+    let err = if !valid_identifier(table) { "invalid identifier: ${table}" }
+        else if !valid_identifier(primary_key) { "invalid identifier: ${primary_key}" }
+        else { "" }
+    Model {
+        table: table.clone(),
+        primary_key: primary_key.clone(),
+        columns: Vec.new<str>(),
+        fillable: Vec.new<str>(),
+        timestamps: false,
+        error: err,
+    }
+}
+
+fn Model.fail(move m: Model, msg: str) -> Model {
+    if m.error.is_empty() { m.error = msg.clone() }
+    m
+}
+
+pub fn Model.column(move m: Model, name: str, fillable: bool) -> Model {
+    if !valid_identifier(name) { return m.fail("invalid identifier: ${name}") }
+    m.columns.push(name.clone())
+    if fillable && name != m.primary_key { m.fillable.push(name.clone()) }
+    m
+}
+
+pub fn Model.columns(move m: Model, names: Vec<str>, fillable: bool) -> Model {
+    for n in names { m = m.column(n, fillable) }
+    m
+}
+
+// Expects created_at / updated_at TEXT columns; save_at() stamps them
+// from a caller-supplied timestamp string (bound as a parameter).
+pub fn Model.with_timestamps(move m: Model) -> Model {
+    m.timestamps = true
+    if !m.has_column("created_at") { m.columns.push("created_at") }
+    if !m.has_column("updated_at") { m.columns.push("updated_at") }
+    m
+}
+
+pub fn Model.is_fillable(m: Model, name: str) -> bool {
+    for f in m.fillable { if f == name { return true } }
+    false
+}
+
+fn Model.has_column(m: Model, name: str) -> bool {
+    if name == m.primary_key { return true }
+    for c in m.columns { if c == name { return true } }
+    false
+}
+
+// ---------- records ----------
+
+pub struct Record {
+    values: Map<str, Value>
+    dirty: Vec<str>
+    persisted: bool
+}
+
+pub fn Model.new_record(m: Model) -> Record {
+    Record { values: Map.new<str, Value>(), dirty: Vec.new<str>(), persisted: false }
+}
+
+pub fn Record.get(r: Record, name: str) -> Value { r.values.lookup(name) ?? .Null }
+pub fn Record.has(r: Record, name: str) -> bool { r.values.contains(name) }
+pub fn Record.is_persisted(r: Record) -> bool { r.persisted }
+pub fn Record.text(r: Record, name: str) -> Option<str> { r.get(name).as_text() }
+pub fn Record.int(r: Record, name: str) -> Option<i64> { r.get(name).as_int() }
+pub fn Record.float(r: Record, name: str) -> Option<f64> { r.get(name).as_float() }
+pub fn Record.boolean(r: Record, name: str) -> Option<bool> { r.get(name).as_bool() }
+
+pub fn Record.is_dirty(r: Record, name: str) -> bool {
+    for d in r.dirty { if d == name { return true } }
+    false
+}
+
+pub fn Record.dirty_columns(r: Record) -> Vec<str> { r.dirty.clone() }
+
+// Trusted assignment; marks the column dirty when the value changes.
+pub fn Record.set(mut r: Record, name: str, value: Value) {
+    let current = r.values.lookup(name)
+    r.values.insert(name.clone(), value.clone())
+    let changed = match current {
+        .None => true,
+        .Some(old) => !values_equal(old, value),
+    }
+    if changed && !r.is_dirty(name) { r.dirty.push(name.clone()) }
+}
+
+// Guarded mass assignment: non-fillable keys are silently ignored.
+// Returns how many values were accepted.
+pub fn Model.fill(m: Model, mut r: Record, values: Map<str, Value>) -> u64 {
+    let accepted: u64 = 0
+    for k in values.keys_view() {
+        if m.is_fillable(k) {
+            r.set(k, values.lookup(k) ?? .Null)
+            accepted = accepted + 1
+        }
+    }
+    accepted
+}
+
+pub fn Model.hydrate(m: Model, row: Row) -> Record {
+    let r = m.new_record()
+    let i: u64 = 0
+    loop {
+        if i >= row.columns.len() { break }
+        let value = if i < row.values.len() { row.values[i].clone() } else { Value.Null }
+        r.values.insert(row.columns[i].clone(), value)
+        i = i + 1
+    }
+    r.persisted = true
+    r
+}
+
+// ---------- model queries ----------
+
+fn Model.base_select(m: Model) -> Select {
+    let q = select(m.table)
+    if m.error.is_empty() { q.error = "" } else { q.error = m.error.clone() }
+    q = q.column(m.primary_key)
+    for c in m.columns {
+        if c != m.primary_key { q = q.column(c) }
+    }
+    q
+}
+
+pub fn Model.all_query(m: Model) -> Select { m.base_select() }
+
+pub fn Model.find_query(m: Model, id: Value) -> Result<Query, str> {
+    m.base_select().where_eq(m.primary_key, id).limit(1).build()
+}
+
+pub fn Model.where_query(m: Model, column: str, value: Value) -> Select {
+    m.base_select().where_eq(column, value)
+}
+
+pub fn Model.count_query(m: Model) -> Result<Query, str> {
+    select(m.table).count_query()
+}
+
+pub fn Model.insert_query(m: Model, r: Record) -> Result<Query, str> {
+    if !m.error.is_empty() { return .Err(m.error.clone()) }
+    let q = insert_into(m.table)
+    let wrote: u64 = 0
+    if r.has(m.primary_key) && !r.get(m.primary_key).is_null() {
+        q = q.set(m.primary_key, r.get(m.primary_key))
+        wrote = wrote + 1
+    }
+    for c in m.columns {
+        if c == m.primary_key { continue }
+        if r.has(c) {
+            q = q.set(c, r.get(c))
+            wrote = wrote + 1
+        }
+    }
+    if wrote == 0 { return .Err("record for ${m.table} has no values to insert") }
+    q.build()
+}
+
+// Only dirty columns are written; the primary key identifies the row.
+pub fn Model.update_query(m: Model, r: Record) -> Result<Query, str> {
+    if !m.error.is_empty() { return .Err(m.error.clone()) }
+    if !r.persisted { return .Err("cannot update a record that was never saved") }
+    if !r.has(m.primary_key) || r.get(m.primary_key).is_null() {
+        return .Err("cannot update ${m.table} record without ${m.primary_key}")
+    }
+    let q = update_table(m.table)
+    let wrote: u64 = 0
+    for c in r.dirty {
+        if c == m.primary_key { continue }
+        if !m.has_column(c) { continue }
+        q = q.set(c, r.get(c))
+        wrote = wrote + 1
+    }
+    if wrote == 0 { return .Err("record for ${m.table} has no changes to save") }
+    q.where_eq(m.primary_key, r.get(m.primary_key)).build()
+}
+
+pub fn Model.delete_query(m: Model, r: Record) -> Result<Query, str> {
+    if !m.error.is_empty() { return .Err(m.error.clone()) }
+    if !r.has(m.primary_key) || r.get(m.primary_key).is_null() {
+        return .Err("cannot delete ${m.table} record without ${m.primary_key}")
+    }
+    delete_from(m.table).where_eq(m.primary_key, r.get(m.primary_key)).build()
+}
+
+// ---------- model execution ----------
+
+pub fn Model.find(m: Model, mut conn: Connection, id: Value) -> Result<Option<Record>, str> {
+    let q = m.find_query(id)
+    if q is .Err(msg) { return .Err(msg.clone()) }
+    let row = conn.query_one(ok_query(q))
+    match row {
+        .Err(msg) => .Err(msg),
+        .Ok(.None) => .Ok(.None),
+        .Ok(.Some(found)) => .Ok(.Some(m.hydrate(found))),
+    }
+}
+
+pub fn Model.all(m: Model, mut conn: Connection) -> Result<Vec<Record>, str> {
+    let q = m.all_query().build()
+    if q is .Err(msg) { return .Err(msg.clone()) }
+    let rows = conn.query(ok_query(q))
+    match rows {
+        .Err(msg) => .Err(msg),
+        .Ok(xs) => {
+            let out = Vec.new<Record>()
+            for row in xs { out.push(m.hydrate(row)) }
+            .Ok(out)
+        },
+    }
+}
+
+// Insert when new, update only dirty columns when persisted. With
+// timestamps on, pass the current time as an ISO-8601 string; it is
+// bound as a parameter like every other value. After an insert, the
+// driver's last insert id becomes the record's primary key (when the
+// record did not already carry one).
+pub fn Model.save_at(m: Model, mut conn: Connection, mut r: Record, now: str) -> Result<ExecResult, str> {
+    if m.timestamps && !now.is_empty() {
+        if !r.persisted && !r.has("created_at") { r.set("created_at", text(now)) }
+        r.set("updated_at", text(now))
+    }
+    let q = if r.persisted { m.update_query(r) } else { m.insert_query(r) }
+    if q is .Err(msg) { return .Err(msg.clone()) }
+    let result = conn.execute(ok_query(q))
+    if result is .Ok(res) {
+        if !r.persisted && (!r.has(m.primary_key) || r.get(m.primary_key).is_null()) {
+            if res.last_insert_id != 0 {
+                r.values.insert(m.primary_key.clone(), .Int(res.last_insert_id))
+            }
+        }
+        r.persisted = true
+        r.dirty = Vec.new<str>()
+    }
+    result
+}
+
+pub fn Model.save(m: Model, mut conn: Connection, mut r: Record) -> Result<ExecResult, str> {
+    m.save_at(mut conn, mut r, "")
+}
+
+pub fn Model.destroy(m: Model, mut conn: Connection, mut r: Record) -> Result<ExecResult, str> {
+    let q = m.delete_query(r)
+    if q is .Err(msg) { return .Err(msg.clone()) }
+    let result = conn.execute(ok_query(q))
+    if result is .Ok(_) { r.persisted = false }
+    result
+}
+
+// ---------- relations ----------
+
+pub struct Relation {
+    kind: str
+    from_table: str
+    to_table: str
+    foreign_key: str
+    local_key: str
+    pivot_table: str
+    pivot_foreign_key: str
+    pivot_related_key: str
+    error: str
+}
+
+fn relation_of(kind: str, from_table: str, to_table: str, foreign_key: str, local_key: str) -> Relation {
+    let err = ""
+    for name in [from_table.clone(), to_table.clone(), foreign_key.clone(), local_key.clone()] {
+        if !valid_identifier(name) && err.is_empty() { err = "invalid identifier: ${name}" }
+    }
+    Relation {
+        kind: kind.clone(),
+        from_table: from_table.clone(),
+        to_table: to_table.clone(),
+        foreign_key: foreign_key.clone(),
+        local_key: local_key.clone(),
+        pivot_table: "",
+        pivot_foreign_key: "",
+        pivot_related_key: "",
+        error: err,
+    }
+}
+
+// Parent has many children: children.<foreign_key> = parent.<local_key>
+pub fn has_many(from_table: str, to_table: str, foreign_key: str, local_key: str) -> Relation {
+    relation_of("has_many", from_table, to_table, foreign_key, local_key)
+}
+
+pub fn has_one(from_table: str, to_table: str, foreign_key: str, local_key: str) -> Relation {
+    relation_of("has_one", from_table, to_table, foreign_key, local_key)
+}
+
+// Child belongs to parent: parent.<local_key> = child.<foreign_key>
+// (foreign_key lives on from_table, local_key on to_table).
+pub fn belongs_to(from_table: str, to_table: str, foreign_key: str, local_key: str) -> Relation {
+    relation_of("belongs_to", from_table, to_table, foreign_key, local_key)
+}
+
+pub fn many_to_many(from_table: str, to_table: str, pivot_table: str, pivot_foreign_key: str, pivot_related_key: str, local_key: str) -> Relation {
+    let r = relation_of("many_to_many", from_table, to_table, pivot_related_key, local_key)
+    for name in [pivot_table.clone(), pivot_foreign_key.clone(), pivot_related_key.clone()] {
+        if !valid_identifier(name) && r.error.is_empty() { r.error = "invalid identifier: ${name}" }
+    }
+    r.pivot_table = pivot_table.clone()
+    r.pivot_foreign_key = pivot_foreign_key.clone()
+    r.pivot_related_key = pivot_related_key.clone()
+    r
+}
+
+pub fn Relation.kind_name(r: Relation) -> str { r.kind.clone() }
+
+// Query for the related rows of one record. `key` is the record's
+// local_key value (has_many/has_one/many_to_many) or its foreign_key
+// value (belongs_to). Always bound as a parameter.
+pub fn Relation.query_for(r: Relation, key: Value) -> Result<Query, str> {
+    if !r.error.is_empty() { return .Err(r.error.clone()) }
+    if r.kind == "has_many" {
+        return select(r.to_table).where_eq(r.foreign_key, key).build()
+    }
+    if r.kind == "has_one" {
+        return select(r.to_table).where_eq(r.foreign_key, key).limit(1).build()
+    }
+    if r.kind == "belongs_to" {
+        return select(r.to_table).where_eq(r.local_key, key).limit(1).build()
+    }
+    if r.kind == "many_to_many" {
+        return select(r.to_table)
+            .column("${r.to_table}.*")
+            .join(r.pivot_table, "${r.pivot_table}.${r.pivot_related_key}", "${r.to_table}.${r.local_key}")
+            .where_eq("${r.pivot_table}.${r.pivot_foreign_key}", key)
+            .build()
+    }
+    .Err("unknown relation kind: ${r.kind}")
+}
+
+// Eager loading: one query for many parents (WHERE fk IN (?, ?, ...))
+// instead of one query per parent. Pair with group_rows_by().
+pub fn Relation.eager_query(r: Relation, keys: Vec<Value>) -> Result<Query, str> {
+    if !r.error.is_empty() { return .Err(r.error.clone()) }
+    if r.kind == "has_many" || r.kind == "has_one" {
+        return select(r.to_table).where_in(r.foreign_key, keys).build()
+    }
+    if r.kind == "belongs_to" {
+        return select(r.to_table).where_in(r.local_key, keys).build()
+    }
+    if r.kind == "many_to_many" {
+        return select(r.to_table)
+            .column("${r.to_table}.*")
+            .column("${r.pivot_table}.${r.pivot_foreign_key}")
+            .join(r.pivot_table, "${r.pivot_table}.${r.pivot_related_key}", "${r.to_table}.${r.local_key}")
+            .where_in("${r.pivot_table}.${r.pivot_foreign_key}", keys)
+            .build()
+    }
+    .Err("unknown relation kind: ${r.kind}")
+}
+
+// Group eager-loaded rows by their foreign-key value (display form),
+// ready to attach to each parent record.
+pub fn group_rows_by(rows: Vec<Row>, column: str) -> Map<str, Vec<Row>> {
+    let groups = Map.new<str, Vec<Row>>()
+    for row in rows {
+        let key = row.get(column).display()
+        let bucket = groups.lookup(key) ?? Vec.new<Row>()
+        bucket.push(row.clone())
+        groups.insert(key, bucket)
+    }
+    groups
+}
+
+pub fn Relation.attach_query(r: Relation, local_id: Value, related_id: Value) -> Result<Query, str> {
+    if !r.error.is_empty() { return .Err(r.error.clone()) }
+    if r.kind != "many_to_many" { return .Err("attach is only for many_to_many relations") }
+    insert_into(r.pivot_table)
+        .set(r.pivot_foreign_key, local_id)
+        .set(r.pivot_related_key, related_id)
+        .build()
+}
+
+pub fn Relation.detach_query(r: Relation, local_id: Value, related_id: Value) -> Result<Query, str> {
+    if !r.error.is_empty() { return .Err(r.error.clone()) }
+    if r.kind != "many_to_many" { return .Err("detach is only for many_to_many relations") }
+    delete_from(r.pivot_table)
+        .where_eq(r.pivot_foreign_key, local_id)
+        .where_eq(r.pivot_related_key, related_id)
+        .build()
+}

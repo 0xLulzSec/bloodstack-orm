@@ -1,0 +1,500 @@
+namespace bloodstack_orm
+
+fn sql_of(r: Result<Query, str>) -> str {
+    match r { .Ok(q) => q.sql.clone(), .Err(m) => "ERR:${m}" }
+}
+
+fn params_of(r: Result<Query, str>) -> Vec<Value> {
+    match r { .Ok(q) => q.params.clone(), .Err(_) => Vec.new<Value>() }
+}
+
+fn users_model() -> Model {
+    Model.new("users", "id")
+        .column("name", true)
+        .column("email", true)
+        .column("age", true)
+        .column("admin", false)
+}
+
+test "select basic parameterized" {
+    let q = select("users").column("id").column("name")
+        .where_eq("email", text("ana@example.com")).build()
+    assert sql_of(q) == "SELECT \"id\", \"name\" FROM \"users\" WHERE \"email\" = ?"
+    assert params_of(q).len() == 1
+    assert params_of(q)[0].display() == "ana@example.com"
+}
+
+test "select star default and operators" {
+    let q = select("users").where_op("age", ">=", int(18)).where_op("age", "<", int(65)).build()
+    assert sql_of(q) == "SELECT * FROM \"users\" WHERE \"age\" >= ? AND \"age\" < ?"
+    assert params_of(q).len() == 2
+}
+
+test "injection value stays a parameter" {
+    let evil = "x'; DROP TABLE users; --"
+    let q = select("users").where_eq("name", text(evil)).build()
+    assert !sql_of(q).contains("DROP")
+    assert !sql_of(q).contains(evil)
+    assert params_of(q)[0].display() == evil
+}
+
+test "injection identifier rejected" {
+    assert select("users; DROP TABLE users").build() is .Err(_)
+    assert select("users").column("name FROM users; --").build() is .Err(_)
+    assert select("users").where_eq("1=1 OR name", int(1)).build() is .Err(_)
+    assert !valid_identifier("a b")
+    assert !valid_identifier("9lives")
+    assert valid_identifier("user_2")
+    assert valid_identifier("users.id")
+}
+
+test "injection operator and direction rejected" {
+    assert select("users").where_op("age", "= 18 OR 1=1 --", int(1)).build() is .Err(_)
+    assert select("users").order_by("name", "asc; DROP TABLE users").build() is .Err(_)
+    assert select("users").aggregate("COUNT; DROP", "*", "n").build() is .Err(_)
+}
+
+test "or where null and like" {
+    let q = select("users").where_eq("name", text("Ana"))
+        .or_where_eq("name", text("Budi")).where_not_null("email")
+        .where_like("email", "%@example.com").build()
+    assert sql_of(q) == "SELECT * FROM \"users\" WHERE \"name\" = ? OR \"name\" = ? AND \"email\" IS NOT NULL AND \"email\" LIKE ?"
+    assert params_of(q).len() == 3
+}
+
+test "where in and empty in" {
+    let ids = Vec.new<Value>()
+    ids.push(int(1))
+    ids.push(int(2))
+    ids.push(int(3))
+    let q = select("users").where_in("id", ids).build()
+    assert sql_of(q) == "SELECT * FROM \"users\" WHERE \"id\" IN (?, ?, ?)"
+    assert params_of(q).len() == 3
+    let empty = select("users").where_in("id", Vec.new<Value>()).build()
+    assert sql_of(empty) == "SELECT * FROM \"users\" WHERE 1 = 0"
+    assert params_of(empty).len() == 0
+}
+
+test "between distinct group having aggregate" {
+    let q = select("orders").distinct().column("user_id")
+        .aggregate("SUM", "total", "revenue")
+        .where_between("total", int(10), int(99))
+        .group_by("user_id").having_count(">", 2).build()
+    assert sql_of(q) == "SELECT DISTINCT \"user_id\", SUM(\"total\") AS \"revenue\" FROM \"orders\" WHERE \"total\" BETWEEN ? AND ? GROUP BY \"user_id\" HAVING COUNT(*) > ?"
+    assert params_of(q).len() == 3
+}
+
+test "join order limit offset parameterized" {
+    let q = select("posts").column("posts.id").column("users.name")
+        .join("users", "users.id", "posts.user_id")
+        .left_join("tags", "tags.post_id", "posts.id")
+        .order_by("posts.id", "desc").limit(10).offset(20).build()
+    assert sql_of(q) == "SELECT \"posts\".\"id\", \"users\".\"name\" FROM \"posts\" INNER JOIN \"users\" ON \"users\".\"id\" = \"posts\".\"user_id\" LEFT JOIN \"tags\" ON \"tags\".\"post_id\" = \"posts\".\"id\" ORDER BY \"posts\".\"id\" DESC LIMIT ? OFFSET ?"
+    assert params_of(q)[0].display() == "10"
+    assert params_of(q)[1].display() == "20"
+}
+
+test "paginate and offset only" {
+    let q = select("users").paginate(3, 25).build()
+    assert sql_of(q).ends_with("LIMIT ? OFFSET ?")
+    assert params_of(q)[1].display() == "50"
+    assert select("users").paginate(0, 25).build() is .Err(_)
+    let off = select("users").offset(5).build()
+    assert sql_of(off).ends_with("LIMIT -1 OFFSET ?")
+}
+
+test "count and exists queries" {
+    let c = select("users").where_eq("admin", boolean(true)).count_query()
+    assert sql_of(c) == "SELECT COUNT(*) AS \"count\" FROM \"users\" WHERE \"admin\" = ?"
+    let e = select("users").where_eq("email", text("a@b.c")).exists_query()
+    assert sql_of(e) == "SELECT 1 FROM \"users\" WHERE \"email\" = ? LIMIT ?"
+}
+
+test "insert single and multi row" {
+    let one = insert_into("users").set("name", text("Ana")).set("age", int(31)).build()
+    assert sql_of(one) == "INSERT INTO \"users\" (\"name\", \"age\") VALUES (?, ?)"
+    let cols = Vec.new<str>()
+    cols.push("name")
+    cols.push("age")
+    let r1 = Vec.new<Value>()
+    r1.push(text("Ana"))
+    r1.push(int(31))
+    let r2 = Vec.new<Value>()
+    r2.push(text("Budi"))
+    r2.push(int(28))
+    let many = insert_into("users").columns(cols).add_row(r1).add_row(r2).build()
+    assert sql_of(many) == "INSERT INTO \"users\" (\"name\", \"age\") VALUES (?, ?), (?, ?)"
+    assert params_of(many).len() == 4
+}
+
+test "insert row width mismatch and empty" {
+    let cols = Vec.new<str>()
+    cols.push("name")
+    cols.push("age")
+    let bad = Vec.new<Value>()
+    bad.push(text("Ana"))
+    assert insert_into("users").columns(cols).add_row(bad).build() is .Err(_)
+    assert insert_into("users").build() is .Err(_)
+}
+
+test "insert or ignore replace returning" {
+    let ret = Vec.new<str>()
+    ret.push("id")
+    let q = insert_into("users").or_ignore().set("email", text("a@b.c")).returning(ret).build()
+    assert sql_of(q) == "INSERT OR IGNORE INTO \"users\" (\"email\") VALUES (?) RETURNING \"id\""
+    let r = insert_into("users").or_replace().set("email", text("a@b.c")).build()
+    assert sql_of(r).starts_with("INSERT OR REPLACE INTO")
+}
+
+test "upsert do update and do nothing" {
+    let conflict = Vec.new<str>()
+    conflict.push("email")
+    let update_cols = Vec.new<str>()
+    update_cols.push("name")
+    let q = insert_into("users").set("email", text("a@b.c")).set("name", text("Ana"))
+        .on_conflict_do_update(conflict, update_cols).build()
+    assert sql_of(q) == "INSERT INTO \"users\" (\"email\", \"name\") VALUES (?, ?) ON CONFLICT (\"email\") DO UPDATE SET \"name\" = excluded.\"name\""
+    let conflict2 = Vec.new<str>()
+    conflict2.push("email")
+    let n = insert_into("users").set("email", text("a@b.c")).on_conflict_do_nothing(conflict2).build()
+    assert sql_of(n).ends_with("ON CONFLICT (\"email\") DO NOTHING")
+}
+
+test "update requires where unless opted in" {
+    assert update_table("users").set("name", text("X")).build() is .Err(_)
+    let q = update_table("users").set("name", text("X")).where_eq("id", int(7)).build()
+    assert sql_of(q) == "UPDATE \"users\" SET \"name\" = ? WHERE \"id\" = ?"
+    assert params_of(q)[0].display() == "X"
+    assert params_of(q)[1].display() == "7"
+    let all = update_table("users").set("admin", boolean(false)).allow_all_rows().build()
+    assert sql_of(all) == "UPDATE \"users\" SET \"admin\" = ?"
+}
+
+test "delete requires where unless opted in" {
+    assert delete_from("users").build() is .Err(_)
+    let q = delete_from("users").where_op("age", "<", int(13)).build()
+    assert sql_of(q) == "DELETE FROM \"users\" WHERE \"age\" < ?"
+    let all = delete_from("users").allow_all_rows().build()
+    assert sql_of(all) == "DELETE FROM \"users\""
+}
+
+test "query validation and bind plan" {
+    let bad = Query.new("SELECT * FROM \"users\" WHERE \"id\" = ?", Vec.new<Value>())
+    assert bad.validate() is .Err(_)
+    let ps = Vec.new<Value>()
+    ps.push(text("Ana"))
+    ps.push(int(7))
+    ps.push(sql_null())
+    let q = Query.new("SELECT ?, ?, ?", ps)
+    assert q.validate() is .Ok(_)
+    let plan = q.bind_plan()
+    assert plan[0] == "1:TEXT"
+    assert plan[1] == "2:INTEGER"
+    assert plan[2] == "3:NULL"
+}
+
+test "value conversions" {
+    assert int(7).as_int() == .Some(7)
+    assert boolean(true).as_int() == .Some(1)
+    assert int(1).as_bool() == .Some(true)
+    assert text("x").as_int() is .None
+    assert float(1.5).kind() == "REAL"
+    assert values_equal(text("a"), text("a"))
+    assert !values_equal(int(1), boolean(true))
+}
+
+test "row access" {
+    let cols = Vec.new<str>()
+    cols.push("id")
+    cols.push("name")
+    let vs = Vec.new<Value>()
+    vs.push(int(3))
+    vs.push(text("Ana"))
+    let row = Row.new(cols, vs)
+    assert row.int("id") == .Some(3)
+    assert row.text("name") == .Some("Ana")
+    assert row.get("nope").is_null()
+    assert !row.has("nope")
+}
+
+test "create table with defaults and references" {
+    let t = create_table("posts")
+        .column(id_column("id").autoincrement())
+        .column(int_column("user_id").not_null().references("users", "id", "CASCADE"))
+        .column(text_column("title").not_null().default_text("o'clock"))
+        .column(bool_column("published").default_bool(false))
+        .column(timestamp_column("created_at").default_current_timestamp())
+        .build(true)
+    assert sql_of(t) == "CREATE TABLE IF NOT EXISTS \"posts\" (\"id\" INTEGER PRIMARY KEY AUTOINCREMENT, \"user_id\" INTEGER NOT NULL REFERENCES \"users\" (\"id\") ON DELETE CASCADE, \"title\" TEXT NOT NULL DEFAULT 'o''clock', \"published\" INTEGER DEFAULT 0, \"created_at\" TEXT DEFAULT CURRENT_TIMESTAMP)"
+}
+
+test "schema rejects bad identifiers and actions" {
+    assert create_table("posts; DROP").column(id_column("id")).build(false) is .Err(_)
+    assert text_column("title").references("users", "id", "CASCADE; DROP").sql() is .Err(_)
+    assert int_column("n").autoincrement().sql() is .Err(_)
+    assert drop_table("users; --", true) is .Err(_)
+}
+
+test "index and alter statements" {
+    let cols = Vec.new<str>()
+    cols.push("email")
+    let idx = create_index("idx_users_email", "users", cols, true, true)
+    assert sql_of(idx) == "CREATE UNIQUE INDEX IF NOT EXISTS \"idx_users_email\" ON \"users\" (\"email\")"
+    assert sql_of(add_column("users", text_column("bio"))) == "ALTER TABLE \"users\" ADD COLUMN \"bio\" TEXT"
+    assert sql_of(rename_column("users", "bio", "about")) == "ALTER TABLE \"users\" RENAME COLUMN \"bio\" TO \"about\""
+    assert sql_of(drop_column("users", "about")) == "ALTER TABLE \"users\" DROP COLUMN \"about\""
+    assert sql_of(rename_table("users", "people")) == "ALTER TABLE \"users\" RENAME TO \"people\""
+    assert sql_of(drop_index("idx_users_email", true)) == "DROP INDEX IF EXISTS \"idx_users_email\""
+}
+
+test "connection recording execute and query" {
+    let conn = Connection.recording()
+    conn.queue_result(1, 42)
+    let q = insert_into("users").set("name", text("Ana")).build()
+    let r = conn.execute(params_query(q))
+    assert r is .Ok(_)
+    assert conn.last_insert_id() == 42
+    assert conn.history_len() == 1
+    let cols = Vec.new<str>()
+    cols.push("count")
+    let vs = Vec.new<Value>()
+    vs.push(int(5))
+    let rows = Vec.new<Row>()
+    rows.push(Row.new(cols, vs))
+    conn.queue_rows(rows)
+    let n = conn.query_int(params_query(select("users").count_query()))
+    assert n == .Ok(.Some(5))
+}
+
+fn params_query(r: Result<Query, str>) -> Query {
+    match r { .Ok(q) => q.clone(), .Err(_) => Query.new("", Vec.new<Value>()) }
+}
+
+test "connection rejects placeholder mismatch" {
+    let conn = Connection.recording()
+    let bad = Query.new("DELETE FROM \"users\" WHERE \"id\" = ?", Vec.new<Value>())
+    assert conn.execute(bad) is .Err(_)
+    assert conn.history_len() == 0
+}
+
+test "transaction commit and nested savepoints" {
+    let conn = Connection.recording()
+    assert conn.begin() is .Ok(_)
+    assert conn.in_transaction()
+    assert conn.begin() is .Ok(_)
+    assert conn.transaction_depth() == 2
+    assert conn.rollback() is .Ok(_)
+    assert conn.transaction_depth() == 1
+    assert conn.commit() is .Ok(_)
+    assert !conn.in_transaction()
+    assert conn.history_sql(0) == .Some("BEGIN")
+    assert conn.history_sql(1) == .Some("SAVEPOINT \"sp_1\"")
+    assert conn.history_sql(2) == .Some("ROLLBACK TO SAVEPOINT \"sp_1\"")
+    assert conn.history_sql(3) == .Some("RELEASE SAVEPOINT \"sp_1\"")
+    assert conn.history_sql(4) == .Some("COMMIT")
+    assert conn.commit() is .Err(_)
+    assert conn.rollback() is .Err(_)
+}
+
+test "run in transaction rolls back on failure" {
+    let conn = Connection.recording()
+    let batch = Vec.new<Query>()
+    batch.push(params_query(insert_into("users").set("name", text("Ana")).build()))
+    batch.push(params_query(insert_into("users").set("name", text("Budi")).build()))
+    // first execute after BEGIN succeeds, second fails
+    conn.queue_result(1, 1)
+    let ok = conn.run_in_transaction(batch)
+    assert ok == .Ok(2)
+    assert !conn.in_transaction()
+
+    let conn2 = Connection.recording()
+    let batch2 = Vec.new<Query>()
+    batch2.push(params_query(insert_into("users").set("name", text("Ana")).build()))
+    // BEGIN consumes no failure; arm failure so the insert fails:
+    // queue a result for BEGIN path is not needed, fail_next hits BEGIN,
+    // so instead begin manually then run batch as nested savepoint.
+    assert conn2.begin() is .Ok(_)
+    conn2.fail_next("disk full")
+    let failed = conn2.run_in_transaction(batch2)
+    assert failed is .Err(_)
+    assert conn2.transaction_depth() == 1
+    assert conn2.rollback() is .Ok(_)
+}
+
+test "migrator pending order and duplicates" {
+    let m = Migrator.new()
+        .add(Migration.new(2, "add_posts"))
+        .add(Migration.new(1, "create_users"))
+        .add(Migration.new(3, "add_index"))
+    let applied = Vec.new<i64>()
+    applied.push(1)
+    let pending = m.pending(applied)
+    assert pending is .Ok(_)
+    let list = match pending { .Ok(xs) => xs.clone(), .Err(_) => Vec.new<Migration>() }
+    assert list.len() == 2
+    assert list[0].version == 2
+    assert list[1].version == 3
+    let dup = Migrator.new().add(Migration.new(1, "a")).add(Migration.new(1, "b"))
+    assert dup.pending(Vec.new<i64>()) is .Err(_)
+}
+
+test "migrator apply and rollback last" {
+    let create = params_query(create_table("users").column(id_column("id")).build(true))
+    let drop = params_query(drop_table("users", true))
+    let m = Migrator.new().add(
+        Migration.new(1, "create_users").add_up(create).add_down(drop))
+    let conn = Connection.recording()
+    let done = m.apply(mut conn, Vec.new<i64>())
+    assert done == .Ok(single_version(1))
+    // ensure table, BEGIN, create, record, COMMIT
+    assert conn.history_len() == 5
+    assert conn.history_sql(1) == .Some("BEGIN")
+    assert conn.history_sql(4) == .Some("COMMIT")
+    let applied = Vec.new<i64>()
+    applied.push(1)
+    let back = m.rollback_last(mut conn, applied)
+    assert back == .Ok(.Some(1))
+    assert conn.history_sql(5) == .Some("BEGIN")
+    assert m.rollback_last(mut conn, Vec.new<i64>()) == .Ok(.None)
+}
+
+fn single_version(v: i64) -> Vec<i64> {
+    let xs = Vec.new<i64>()
+    xs.push(v)
+    xs
+}
+
+test "model insert query from record" {
+    let users = users_model()
+    let r = users.new_record()
+    r.set("name", text("Ana"))
+    r.set("email", text("ana@example.com"))
+    let q = users.insert_query(r)
+    assert sql_of(q) == "INSERT INTO \"users\" (\"name\", \"email\") VALUES (?, ?)"
+    assert params_of(q).len() == 2
+}
+
+test "model fill guards mass assignment" {
+    let users = users_model()
+    let r = users.new_record()
+    let input = Map.new<str, Value>()
+    input.insert("name", text("Ana"))
+    input.insert("admin", boolean(true))
+    input.insert("id", int(999))
+    let accepted = users.fill(mut r, input)
+    assert accepted == 1
+    assert r.text("name") == .Some("Ana")
+    assert !r.has("admin")
+    assert !r.has("id")
+}
+
+test "model save insert then dirty-only update" {
+    let users = users_model().with_timestamps()
+    let conn = Connection.recording()
+    conn.queue_result(1, 42)
+    let r = users.new_record()
+    r.set("name", text("Ana"))
+    let saved = users.save_at(mut conn, mut r, "2026-12-31T12:00:00Z")
+    assert saved is .Ok(_)
+    assert r.int("id") == .Some(42)
+    assert r.is_persisted()
+    assert r.dirty_columns().len() == 0
+    let insert_sql = conn.history_sql(0) ?? ""
+    assert insert_sql.contains("\"created_at\"")
+    r.set("name", text("Ana Maria"))
+    assert r.is_dirty("name")
+    let q = users.update_query(r)
+    assert sql_of(q) == "UPDATE \"users\" SET \"name\" = ? WHERE \"id\" = ?"
+    r.set("name", text("Ana Maria"))
+    assert r.dirty_columns().len() == 1
+}
+
+test "model update guards" {
+    let users = users_model()
+    let fresh = users.new_record()
+    fresh.set("name", text("Ana"))
+    assert users.update_query(fresh) is .Err(_)
+    let cols = Vec.new<str>()
+    cols.push("id")
+    cols.push("name")
+    let vs = Vec.new<Value>()
+    vs.push(int(1))
+    vs.push(text("Ana"))
+    let loaded = users.hydrate(Row.new(cols, vs))
+    assert loaded.is_persisted()
+    assert users.update_query(loaded) is .Err(_)
+    assert sql_of(users.delete_query(loaded)) == "DELETE FROM \"users\" WHERE \"id\" = ?"
+    assert sql_of(users.find_query(int(1))) == "SELECT \"id\", \"name\", \"email\", \"age\", \"admin\" FROM \"users\" WHERE \"id\" = ? LIMIT ?"
+}
+
+test "model find and all through connection" {
+    let users = users_model()
+    let conn = Connection.recording()
+    let cols = Vec.new<str>()
+    cols.push("id")
+    cols.push("name")
+    let vs = Vec.new<Value>()
+    vs.push(int(9))
+    vs.push(text("Budi"))
+    let rows = Vec.new<Row>()
+    rows.push(Row.new(cols, vs))
+    conn.queue_rows(rows)
+    let found = users.find(mut conn, int(9))
+    assert found is .Ok(_)
+    let record = match found {
+        .Ok(.Some(r)) => r.clone(),
+        _ => users.new_record(),
+    }
+    assert record.text("name") == .Some("Budi")
+    conn.queue_rows(Vec.new<Row>())
+    let none = users.find(mut conn, int(404))
+    assert none is .Ok(_)
+}
+
+test "relations has many belongs to has one" {
+    let posts = has_many("users", "posts", "user_id", "id")
+    assert sql_of(posts.query_for(int(42))) == "SELECT * FROM \"posts\" WHERE \"user_id\" = ?"
+    let author = belongs_to("posts", "users", "user_id", "id")
+    assert sql_of(author.query_for(int(42))) == "SELECT * FROM \"users\" WHERE \"id\" = ? LIMIT ?"
+    let profile = has_one("users", "profiles", "user_id", "id")
+    assert sql_of(profile.query_for(int(42))).ends_with("LIMIT ?")
+    assert has_many("users; DROP", "posts", "user_id", "id").query_for(int(1)) is .Err(_)
+}
+
+test "relation many to many attach detach" {
+    let tags = many_to_many("posts", "tags", "post_tags", "post_id", "tag_id", "id")
+    let q = tags.query_for(int(5))
+    assert sql_of(q) == "SELECT \"tags\".* FROM \"tags\" INNER JOIN \"post_tags\" ON \"post_tags\".\"tag_id\" = \"tags\".\"id\" WHERE \"post_tags\".\"post_id\" = ?"
+    assert sql_of(tags.attach_query(int(5), int(9))) == "INSERT INTO \"post_tags\" (\"post_id\", \"tag_id\") VALUES (?, ?)"
+    assert sql_of(tags.detach_query(int(5), int(9))) == "DELETE FROM \"post_tags\" WHERE \"post_id\" = ? AND \"tag_id\" = ?"
+    let posts = has_many("users", "posts", "user_id", "id")
+    assert posts.attach_query(int(1), int(2)) is .Err(_)
+}
+
+test "eager query and grouping" {
+    let posts = has_many("users", "posts", "user_id", "id")
+    let keys = Vec.new<Value>()
+    keys.push(int(1))
+    keys.push(int(2))
+    let q = posts.eager_query(keys)
+    assert sql_of(q) == "SELECT * FROM \"posts\" WHERE \"user_id\" IN (?, ?)"
+    let cols = Vec.new<str>()
+    cols.push("id")
+    cols.push("user_id")
+    let rows = Vec.new<Row>()
+    let v1 = Vec.new<Value>()
+    v1.push(int(10))
+    v1.push(int(1))
+    rows.push(Row.new(cols, v1))
+    let v2 = Vec.new<Value>()
+    v2.push(int(11))
+    v2.push(int(1))
+    rows.push(Row.new(cols, v2))
+    let v3 = Vec.new<Value>()
+    v3.push(int(12))
+    v3.push(int(2))
+    rows.push(Row.new(cols, v3))
+    let groups = group_rows_by(rows, "user_id")
+    assert (groups.lookup("1") ?? Vec.new<Row>()).len() == 2
+    assert (groups.lookup("2") ?? Vec.new<Row>()).len() == 1
+}

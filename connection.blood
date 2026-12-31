@@ -1,0 +1,200 @@
+namespace bloodstack_orm
+
+// Execution abstraction.
+//
+// Blood's std has no SQLite driver, so this package generates SQL plus
+// bound parameters and hands both to a driver through Connection. A real
+// SQLite adapter is a small shim with exactly this contract:
+//
+//   execute(query) -> prepare query.sql, bind query.params in order to
+//                     the "?" placeholders (see Query.bind_plan), step,
+//                     report rows affected + last insert rowid.
+//   query(query)   -> same binding, then read each row into Row.
+//
+// The adapter must never format a param into the SQL text.
+//
+// Two drivers ship here so the whole stack is runnable and testable today:
+//   recording — records every query, returns queued results/rows.
+//   failing   — recording, plus fail_next() error injection.
+// Wiring a native driver means implementing the same two operations
+// against Connection's fields (history, depth, last_insert_id).
+
+pub struct ExecResult {
+    rows_affected: u64
+    last_insert_id: i64
+}
+
+pub fn ExecResult.new(rows_affected: u64, last_insert_id: i64) -> ExecResult {
+    ExecResult { rows_affected: rows_affected, last_insert_id: last_insert_id }
+}
+
+pub struct Connection {
+    driver: str
+    history: Vec<Query>
+    queued_results: Vec<ExecResult>
+    result_pos: u64
+    queued_rows: Vec<Vec<Row>>
+    rows_pos: u64
+    depth: u64
+    fail_message: str
+    last_insert_id: i64
+}
+
+pub fn Connection.recording() -> Connection {
+    Connection {
+        driver: "recording",
+        history: Vec.new<Query>(),
+        queued_results: Vec.new<ExecResult>(),
+        result_pos: 0,
+        queued_rows: Vec.new<Vec<Row>>(),
+        rows_pos: 0,
+        depth: 0,
+        fail_message: "",
+        last_insert_id: 0,
+    }
+}
+
+pub fn Connection.driver_name(c: Connection) -> str { c.driver.clone() }
+pub fn Connection.in_transaction(c: Connection) -> bool { c.depth > 0 }
+pub fn Connection.transaction_depth(c: Connection) -> u64 { c.depth }
+pub fn Connection.history_len(c: Connection) -> u64 { c.history.len() }
+pub fn Connection.last_insert_id(c: Connection) -> i64 { c.last_insert_id }
+
+pub fn Connection.last_query(c: Connection) -> Option<Query> {
+    if c.history.is_empty() { return .None }
+    .Some(c.history[c.history.len() - 1].clone())
+}
+
+pub fn Connection.history_sql(c: Connection, index: u64) -> Option<str> {
+    if index >= c.history.len() { return .None }
+    .Some(c.history[index].sql.clone())
+}
+
+// Test/example scripting: the next execute()/query() returns this.
+pub fn Connection.queue_result(mut c: Connection, rows_affected: u64, last_insert_id: i64) {
+    c.queued_results.push(ExecResult.new(rows_affected, last_insert_id))
+}
+
+pub fn Connection.queue_rows(mut c: Connection, rows: Vec<Row>) {
+    c.queued_rows.push(rows.clone())
+}
+
+// The next execute()/query() fails with this message (once).
+pub fn Connection.fail_next(mut c: Connection, message: str) {
+    c.fail_message = message.clone()
+}
+
+fn Connection.check(mut c: Connection, q: Query) -> Result<Query, str> {
+    let valid = q.validate()
+    if valid is .Err(m) { return .Err(m) }
+    if !c.fail_message.is_empty() {
+        let msg = c.fail_message.clone()
+        c.fail_message = ""
+        return .Err(msg.clone())
+    }
+    c.history.push(q.clone())
+    .Ok(q.clone())
+}
+
+pub fn Connection.execute(mut c: Connection, q: Query) -> Result<ExecResult, str> {
+    let checked = c.check(q)
+    if checked is .Err(m) { return .Err(m) }
+    if c.result_pos < c.queued_results.len() {
+        let r = c.queued_results[c.result_pos].clone()
+        c.result_pos = c.result_pos + 1
+        c.last_insert_id = r.last_insert_id
+        return .Ok(r)
+    }
+    .Ok(ExecResult.new(1, c.last_insert_id))
+}
+
+pub fn Connection.query(mut c: Connection, q: Query) -> Result<Vec<Row>, str> {
+    let checked = c.check(q)
+    if checked is .Err(m) { return .Err(m) }
+    if c.rows_pos < c.queued_rows.len() {
+        let rows = c.queued_rows[c.rows_pos].clone()
+        c.rows_pos = c.rows_pos + 1
+        return .Ok(rows)
+    }
+    .Ok(Vec.new<Row>())
+}
+
+pub fn Connection.query_one(mut c: Connection, q: Query) -> Result<Option<Row>, str> {
+    let rows = c.query(q)
+    match rows {
+        .Err(m) => .Err(m),
+        .Ok(xs) => if xs.is_empty() { .Ok(.None) } else { .Ok(.Some(xs[0].clone())) },
+    }
+}
+
+// Scalar helpers for COUNT(*) / EXISTS style queries.
+pub fn Connection.query_int(mut c: Connection, q: Query) -> Result<Option<i64>, str> {
+    let one = c.query_one(q)
+    match one {
+        .Err(m) => .Err(m),
+        .Ok(.None) => .Ok(.None),
+        .Ok(.Some(row)) => {
+            if row.values.is_empty() { return .Ok(.None) }
+            .Ok(row.values[0].as_int())
+        },
+    }
+}
+
+// ---------- transactions ----------
+//
+// Depth 1 is a real BEGIN/COMMIT/ROLLBACK. Deeper levels use savepoints
+// named sp_<depth> (generated from the depth counter, never caller text),
+// so nested units of work can roll back without aborting the outer one.
+
+fn plain_query(sql: str) -> Query { Query.new(sql, Vec.new<Value>()) }
+
+pub fn Connection.begin(mut c: Connection) -> Result<ExecResult, str> {
+    let sql = if c.depth == 0 { "BEGIN" } else { "SAVEPOINT \"sp_${c.depth}\"" }
+    let r = c.execute(plain_query(sql))
+    if r is .Ok(_) { c.depth = c.depth + 1 }
+    r
+}
+
+pub fn Connection.commit(mut c: Connection) -> Result<ExecResult, str> {
+    if c.depth == 0 { return .Err("commit with no open transaction") }
+    let sql = if c.depth == 1 { "COMMIT" } else { "RELEASE SAVEPOINT \"sp_${c.depth - 1}\"" }
+    let r = c.execute(plain_query(sql))
+    if r is .Ok(_) { c.depth = c.depth - 1 }
+    r
+}
+
+pub fn Connection.rollback(mut c: Connection) -> Result<ExecResult, str> {
+    if c.depth == 0 { return .Err("rollback with no open transaction") }
+    if c.depth == 1 {
+        let r = c.execute(plain_query("ROLLBACK"))
+        if r is .Ok(_) { c.depth = 0 }
+        return r
+    }
+    let name = "sp_${c.depth - 1}"
+    let r = c.execute(plain_query("ROLLBACK TO SAVEPOINT \"${name}\""))
+    if r is .Err(m) { return .Err(m) }
+    let released = c.execute(plain_query("RELEASE SAVEPOINT \"${name}\""))
+    if released is .Ok(_) { c.depth = c.depth - 1 }
+    released
+}
+
+// Run a batch atomically: BEGIN, every query, COMMIT; on the first
+// failure, ROLLBACK and return that error. Returns total rows affected.
+pub fn Connection.run_in_transaction(mut c: Connection, queries: Vec<Query>) -> Result<u64, str> {
+    let begun = c.begin()
+    if begun is .Err(m) { return .Err(m) }
+    let total: u64 = 0
+    for q in queries {
+        let r = c.execute(q.clone())
+        match r {
+            .Err(m) => {
+                let _ = c.rollback()
+                return .Err(m.clone())
+            },
+            .Ok(res) => { total = total + res.rows_affected },
+        }
+    }
+    let done = c.commit()
+    if done is .Err(m) { return .Err(m) }
+    .Ok(total)
+}

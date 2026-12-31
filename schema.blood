@@ -1,0 +1,383 @@
+namespace bloodstack_orm
+
+// Schema builder + migrations.
+//
+// DDL cannot bind identifiers or defaults as parameters, so everything
+// here is allow-listed: column types, referential actions and default
+// expressions come from fixed sets, identifiers are validated and quoted,
+// and literal defaults are rendered by type (text defaults have their
+// quotes doubled, the SQLite escaping rule). Caller text never reaches
+// the SQL unescaped.
+
+// ---------- columns ----------
+
+pub struct Column {
+    name: str
+    kind: str
+    primary_key_flag: bool
+    autoincrement_flag: bool
+    not_null_flag: bool
+    unique_flag: bool
+    default_sql: str
+    reference_table: str
+    reference_column: str
+    on_delete_action: str
+    error: str
+}
+
+fn column_of(name: str, kind: str) -> Column {
+    let err = if valid_identifier(name) { "" } else { "invalid identifier: ${name}" }
+    Column {
+        name: name.clone(),
+        kind: kind.clone(),
+        primary_key_flag: false,
+        autoincrement_flag: false,
+        not_null_flag: false,
+        unique_flag: false,
+        default_sql: "",
+        reference_table: "",
+        reference_column: "",
+        on_delete_action: "",
+        error: err,
+    }
+}
+
+pub fn id_column(name: str) -> Column {
+    let c = column_of(name, "INTEGER")
+    c.primary_key_flag = true
+    c
+}
+pub fn int_column(name: str) -> Column { column_of(name, "INTEGER") }
+pub fn text_column(name: str) -> Column { column_of(name, "TEXT") }
+pub fn real_column(name: str) -> Column { column_of(name, "REAL") }
+pub fn blob_column(name: str) -> Column { column_of(name, "BLOB") }
+pub fn bool_column(name: str) -> Column { column_of(name, "INTEGER") }
+pub fn timestamp_column(name: str) -> Column { column_of(name, "TEXT") }
+
+fn Column.fail(move c: Column, msg: str) -> Column {
+    if c.error.is_empty() { c.error = msg.clone() }
+    c
+}
+
+pub fn Column.primary_key(move c: Column) -> Column { c.primary_key_flag = true; c }
+pub fn Column.autoincrement(move c: Column) -> Column { c.autoincrement_flag = true; c }
+pub fn Column.not_null(move c: Column) -> Column { c.not_null_flag = true; c }
+pub fn Column.unique(move c: Column) -> Column { c.unique_flag = true; c }
+
+pub fn Column.default_int(move c: Column, n: i64) -> Column {
+    c.default_sql = " DEFAULT ${n}"
+    c
+}
+
+pub fn Column.default_float(move c: Column, f: f64) -> Column {
+    c.default_sql = " DEFAULT ${f}"
+    c
+}
+
+pub fn Column.default_bool(move c: Column, b: bool) -> Column {
+    c.default_sql = if b { " DEFAULT 1" } else { " DEFAULT 0" }
+    c
+}
+
+// Text literal default: single quotes are doubled (SQLite escaping), so a
+// value like  o'clock  renders as  'o''clock'  and cannot break out.
+pub fn Column.default_text(move c: Column, s: str) -> Column {
+    c.default_sql = " DEFAULT '${s.replace("'", "''")}'"
+    c
+}
+
+pub fn Column.default_current_timestamp(move c: Column) -> Column {
+    c.default_sql = " DEFAULT CURRENT_TIMESTAMP"
+    c
+}
+
+pub fn valid_referential_action(action: str) -> bool {
+    for allowed in ["CASCADE", "SET NULL", "SET DEFAULT", "RESTRICT", "NO ACTION"] {
+        if action == allowed { return true }
+    }
+    false
+}
+
+pub fn Column.references(move c: Column, table: str, column: str, on_delete: str) -> Column {
+    if !valid_identifier(table) { return c.fail("invalid identifier: ${table}") }
+    if !valid_identifier(column) { return c.fail("invalid identifier: ${column}") }
+    if !on_delete.is_empty() && !valid_referential_action(on_delete) {
+        return c.fail("invalid referential action: ${on_delete}")
+    }
+    c.reference_table = table.clone()
+    c.reference_column = column.clone()
+    c.on_delete_action = on_delete.clone()
+    c
+}
+
+pub fn Column.sql(c: Column) -> Result<str, str> {
+    if !c.error.is_empty() { return .Err(c.error.clone()) }
+    let out = "\"${c.name}\" ${c.kind}".clone()
+    if c.primary_key_flag { out.push(" PRIMARY KEY") }
+    if c.autoincrement_flag {
+        if !c.primary_key_flag || c.kind != "INTEGER" {
+            return .Err("AUTOINCREMENT requires an INTEGER PRIMARY KEY column")
+        }
+        out.push(" AUTOINCREMENT")
+    }
+    if c.not_null_flag { out.push(" NOT NULL") }
+    if c.unique_flag { out.push(" UNIQUE") }
+    out.push(c.default_sql)
+    if !c.reference_table.is_empty() {
+        out.push(" REFERENCES \"${c.reference_table}\" (\"${c.reference_column}\")")
+        if !c.on_delete_action.is_empty() { out.push(" ON DELETE ${c.on_delete_action}") }
+    }
+    .Ok(out)
+}
+
+// ---------- tables ----------
+
+pub struct Table {
+    name: str
+    columns: Vec<Column>
+    foreign_keys: Vec<str>
+    error: str
+}
+
+pub fn create_table(name: str) -> Table {
+    let err = if valid_identifier(name) { "" } else { "invalid identifier: ${name}" }
+    Table { name: name.clone(), columns: Vec.new<Column>(), foreign_keys: Vec.new<str>(), error: err }
+}
+
+fn Table.fail(move t: Table, msg: str) -> Table {
+    if t.error.is_empty() { t.error = msg.clone() }
+    t
+}
+
+pub fn Table.column(move t: Table, column: Column) -> Table {
+    t.columns.push(column.clone())
+    t
+}
+
+pub fn Table.foreign_key(move t: Table, column: str, ref_table: str, ref_column: str, on_delete: str) -> Table {
+    if !valid_identifier(column) { return t.fail("invalid identifier: ${column}") }
+    if !valid_identifier(ref_table) { return t.fail("invalid identifier: ${ref_table}") }
+    if !valid_identifier(ref_column) { return t.fail("invalid identifier: ${ref_column}") }
+    if !on_delete.is_empty() && !valid_referential_action(on_delete) {
+        return t.fail("invalid referential action: ${on_delete}")
+    }
+    let fk = "FOREIGN KEY (\"${column}\") REFERENCES \"${ref_table}\" (\"${ref_column}\")".clone()
+    if !on_delete.is_empty() { fk.push(" ON DELETE ${on_delete}") }
+    t.foreign_keys.push(fk)
+    t
+}
+
+pub fn Table.build(t: Table, if_not_exists: bool) -> Result<Query, str> {
+    if !t.error.is_empty() { return .Err(t.error.clone()) }
+    if t.columns.is_empty() { return .Err("table ${t.name} has no columns") }
+    let parts = Vec.new<str>()
+    for c in t.columns {
+        let rendered = c.sql()
+        if rendered is .Err(m) { return .Err(m.clone()) }
+        parts.push(ok_str(rendered, ""))
+    }
+    for fk in t.foreign_keys { parts.push(fk.clone()) }
+    let guard = if if_not_exists { " IF NOT EXISTS" } else { "" }
+    let sql = "CREATE TABLE${guard} \"${t.name}\" (${std.text.join(parts, ", ")})"
+    Query.new(sql, Vec.new<Value>()).validate()
+}
+
+pub fn drop_table(name: str, if_exists: bool) -> Result<Query, str> {
+    if !valid_identifier(name) { return .Err("invalid identifier: ${name}") }
+    let guard = if if_exists { " IF EXISTS" } else { "" }
+    Query.new("DROP TABLE${guard} \"${name}\"", Vec.new<Value>()).validate()
+}
+
+// ---------- indexes & alterations ----------
+
+pub fn create_index(name: str, table: str, columns: Vec<str>, unique: bool, if_not_exists: bool) -> Result<Query, str> {
+    if !valid_identifier(name) { return .Err("invalid identifier: ${name}") }
+    if !valid_identifier(table) { return .Err("invalid identifier: ${table}") }
+    if columns.is_empty() { return .Err("index ${name} has no columns") }
+    for c in columns {
+        if !valid_identifier(c) { return .Err("invalid identifier: ${c}") }
+    }
+    let uniq = if unique { " UNIQUE" } else { "" }
+    let guard = if if_not_exists { " IF NOT EXISTS" } else { "" }
+    let sql = "CREATE${uniq} INDEX${guard} \"${name}\" ON \"${table}\" (${quoted_list(columns)})"
+    Query.new(sql, Vec.new<Value>()).validate()
+}
+
+pub fn drop_index(name: str, if_exists: bool) -> Result<Query, str> {
+    if !valid_identifier(name) { return .Err("invalid identifier: ${name}") }
+    let guard = if if_exists { " IF EXISTS" } else { "" }
+    Query.new("DROP INDEX${guard} \"${name}\"", Vec.new<Value>()).validate()
+}
+
+pub fn add_column(table: str, column: Column) -> Result<Query, str> {
+    if !valid_identifier(table) { return .Err("invalid identifier: ${table}") }
+    let rendered = column.sql()
+    if rendered is .Err(m) { return .Err(m.clone()) }
+    Query.new("ALTER TABLE \"${table}\" ADD COLUMN ${ok_str(rendered, "")}", Vec.new<Value>()).validate()
+}
+
+pub fn rename_table(from: str, to: str) -> Result<Query, str> {
+    if !valid_identifier(from) { return .Err("invalid identifier: ${from}") }
+    if !valid_identifier(to) { return .Err("invalid identifier: ${to}") }
+    Query.new("ALTER TABLE \"${from}\" RENAME TO \"${to}\"", Vec.new<Value>()).validate()
+}
+
+pub fn rename_column(table: str, from: str, to: str) -> Result<Query, str> {
+    if !valid_identifier(table) { return .Err("invalid identifier: ${table}") }
+    if !valid_identifier(from) { return .Err("invalid identifier: ${from}") }
+    if !valid_identifier(to) { return .Err("invalid identifier: ${to}") }
+    Query.new("ALTER TABLE \"${table}\" RENAME COLUMN \"${from}\" TO \"${to}\"", Vec.new<Value>()).validate()
+}
+
+pub fn drop_column(table: str, column: str) -> Result<Query, str> {
+    if !valid_identifier(table) { return .Err("invalid identifier: ${table}") }
+    if !valid_identifier(column) { return .Err("invalid identifier: ${column}") }
+    Query.new("ALTER TABLE \"${table}\" DROP COLUMN \"${column}\"", Vec.new<Value>()).validate()
+}
+
+// ---------- migrations ----------
+
+pub struct Migration {
+    version: i64
+    name: str
+    up: Vec<Query>
+    down: Vec<Query>
+}
+
+pub fn Migration.new(version: i64, name: str) -> Migration {
+    Migration { version: version, name: name.clone(), up: Vec.new<Query>(), down: Vec.new<Query>() }
+}
+
+pub fn Migration.add_up(move m: Migration, q: Query) -> Migration {
+    m.up.push(q.clone())
+    m
+}
+
+pub fn Migration.add_down(move m: Migration, q: Query) -> Migration {
+    m.down.push(q.clone())
+    m
+}
+
+pub struct Migrator {
+    migrations: Vec<Migration>
+}
+
+pub fn Migrator.new() -> Migrator { Migrator { migrations: Vec.new<Migration>() } }
+
+pub fn Migrator.add(move m: Migrator, migration: Migration) -> Migrator {
+    m.migrations.push(migration.clone())
+    m
+}
+
+pub fn Migrator.ensure_table_query() -> Query {
+    let sql = "CREATE TABLE IF NOT EXISTS \"schema_migrations\" (\"version\" INTEGER PRIMARY KEY, \"name\" TEXT NOT NULL, \"applied_at\" TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+    Query.new(sql, Vec.new<Value>())
+}
+
+pub fn Migrator.applied_query() -> Result<Query, str> {
+    select("schema_migrations").column("version").order_by("version", "asc").build()
+}
+
+pub fn Migrator.record_query(migration: Migration) -> Result<Query, str> {
+    insert_into("schema_migrations")
+        .set("version", int(migration.version))
+        .set("name", text(migration.name))
+        .build()
+}
+
+pub fn Migrator.remove_query(migration: Migration) -> Result<Query, str> {
+    delete_from("schema_migrations").where_eq("version", int(migration.version)).build()
+}
+
+fn ok_migrations(r: Result<Vec<Migration>, str>) -> Vec<Migration> {
+    match r { .Ok(v) => v.clone(), .Err(_) => Vec.new<Migration>() }
+}
+
+fn sorted_migrations(migrations: Vec<Migration>) -> Vec<Migration> {
+    let out = migrations.clone()
+    let n = out.len()
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let j: u64 = 0
+        loop {
+            if j + 1 >= n - i { break }
+            if out[j].version > out[j + 1].version {
+                let tmp = out[j].clone()
+                out[j] = out[j + 1].clone()
+                out[j + 1] = tmp
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    out
+}
+
+fn version_applied(applied: Vec<i64>, version: i64) -> bool {
+    for v in applied { if v == version { return true } }
+    false
+}
+
+// Migrations not yet applied, in version order. Duplicate versions are
+// an error, caught here before anything runs.
+pub fn Migrator.pending(m: Migrator, applied: Vec<i64>) -> Result<Vec<Migration>, str> {
+    let sorted = sorted_migrations(m.migrations)
+    let i: u64 = 0
+    loop {
+        if i + 1 >= sorted.len() { break }
+        if sorted[i].version == sorted[i + 1].version {
+            return .Err("duplicate migration version: ${sorted[i].version}")
+        }
+        i = i + 1
+    }
+    let out = Vec.new<Migration>()
+    for mig in sorted {
+        if !version_applied(applied, mig.version) { out.push(mig.clone()) }
+    }
+    .Ok(out)
+}
+
+// Apply every pending migration, each in its own transaction together
+// with its schema_migrations record. Stops at the first failure (that
+// migration is rolled back; earlier ones stay applied). Returns the
+// versions applied by this call.
+pub fn Migrator.apply(m: Migrator, mut conn: Connection, applied: Vec<i64>) -> Result<Vec<i64>, str> {
+    let ensured = conn.execute(Migrator.ensure_table_query())
+    if ensured is .Err(msg) { return .Err(msg.clone()) }
+    let pending = m.pending(applied)
+    if pending is .Err(msg) { return .Err(msg.clone()) }
+    let done = Vec.new<i64>()
+    for mig in ok_migrations(pending) {
+        let record = Migrator.record_query(mig)
+        if record is .Err(msg) { return .Err(msg.clone()) }
+        let batch = mig.up.clone()
+        batch.push(ok_query(record))
+        let ran = conn.run_in_transaction(batch)
+        if ran is .Err(msg) { return .Err("migration ${mig.version} (${mig.name}) failed: ${msg}") }
+        done.push(mig.version)
+    }
+    .Ok(done)
+}
+
+// Roll back the highest applied migration (its down queries + removing
+// its record, atomically). Returns the version rolled back, if any.
+pub fn Migrator.rollback_last(m: Migrator, mut conn: Connection, applied: Vec<i64>) -> Result<Option<i64>, str> {
+    if applied.is_empty() { return .Ok(.None) }
+    let highest = applied[0]
+    for v in applied { if v > highest { highest = v } }
+    let target: Option<Migration> = .None
+    for mig in m.migrations {
+        if mig.version == highest { target = .Some(mig.clone()) }
+    }
+    if target is .None { return .Err("no migration found for applied version ${highest}") }
+    let mig = target ?? Migration.new(0, "")
+    if mig.down.is_empty() { return .Err("migration ${mig.version} (${mig.name}) has no down queries") }
+    let remove = Migrator.remove_query(mig)
+    if remove is .Err(msg) { return .Err(msg.clone()) }
+    let batch = mig.down.clone()
+    batch.push(ok_query(remove))
+    let ran = conn.run_in_transaction(batch)
+    if ran is .Err(msg) { return .Err("rollback of migration ${mig.version} failed: ${msg}") }
+    .Ok(.Some(mig.version))
+}
