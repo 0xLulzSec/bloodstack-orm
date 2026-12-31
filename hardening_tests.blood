@@ -1,0 +1,989 @@
+namespace bloodstack_orm
+
+// Negative tests for the wave-2 hardening lane: every fix has a
+// test that the bad input/state is refused, not merely that good
+// input works.
+
+fn hard_query(r: Result<Query, str>) -> Query {
+    match r { .Ok(q) => q.clone(), .Err(_) => query_make("SELECT 1", Vec.new<Value>()) }
+}
+
+fn hard_open(path: str) -> Connection needs { Sqlite } {
+    match Connection.open(path) {
+        .Ok(c) => move c,
+        .Err(m) => {
+            assert m.is_empty()
+            Connection.recording()
+        },
+    }
+}
+
+test "where error propagates and or parenthesizes" {
+    // Invalid condition: build fails, no looser WHERE is rendered.
+    assert select("users").where_op("age", "= 1 OR 1=1", int(1)).build() is .Err(_)
+    assert select("users").where_eq("name", text("Ana"))
+        .where_op("age", "BOGUS", int(1)).build() is .Err(_)
+    // OR as the first condition is an error, not silently dropped.
+    assert select("users").or_where_eq("name", text("Ana")).build() is .Err(_)
+    assert update_table("users").set("age", int(1))
+        .or_where_eq("id", int(1)).build() is .Err(_)
+    // Left-associative parenthesization, params in written order.
+    let q = select("users").where_eq("a", int(1)).or_where_eq("b", int(2))
+        .where_eq("c", int(3)).or_where_eq("d", int(4)).build()
+    match q {
+        .Ok(query) => {
+            assert query.sql() == "SELECT * FROM \"users\" WHERE ((\"a\" = ? OR \"b\" = ?) AND \"c\" = ? OR \"d\" = ?)"
+            assert query.params().len() == 4
+        },
+        .Err(m) => assert m.is_empty(),
+    }
+}
+
+test "having aggregate count exists contracts" {
+    assert select("users").group_by("age")
+        .having_count(">", 1).having_count("<", 5).build() is .Err(_)
+    assert select("users").aggregate("SUM", "*", "total").build() is .Err(_)
+    assert select("users").aggregate("COUNT", "*", "total").build() is .Ok(_)
+    // count/exists wrap the whole select: DISTINCT/GROUP/HAVING/
+    // LIMIT/OFFSET are honored, never silently dropped (W3-18 D6).
+    assert select("users").distinct().column("email").count_query() is .Ok(_)
+    assert select("users").group_by("age").count_query() is .Ok(_)
+    assert select("users").group_by("age").having_count(">", 1).count_query() is .Ok(_)
+    assert select("users").limit(5).count_query() is .Ok(_)
+    assert select("users").limit(5).exists_query() is .Ok(_)
+    assert select("users").offset(5).exists_query() is .Ok(_)
+    // A builder error anywhere still fails count/exists.
+    assert select("users").where_eq("age", sql_null()).count_query() is .Err(_)
+    assert select("bad table").exists_query() is .Err(_)
+    assert select("users").where_eq("age", int(3)).count_query() is .Ok(_)
+    assert select("users").where_eq("age", int(3)).exists_query() is .Ok(_)
+}
+
+test "insert mode and conflict are one-time" {
+    let row = Vec.new<Value>()
+    row.push(int(1))
+    let cols = Vec.new<str>()
+    cols.push("id")
+    assert insert_into("users").set("id", int(1)).columns(cols).build() is .Err(_)
+    assert insert_into("users").set("id", int(1)).add_row(row).build() is .Err(_)
+    assert insert_into("users").columns(cols).set("name", text("Ana")).build() is .Err(_)
+    assert insert_into("users").set("id", int(1)).or_ignore().or_replace().build() is .Err(_)
+    assert insert_into("users").set("id", int(1)).or_ignore()
+        .on_conflict_do_nothing(cols).build() is .Err(_)
+    assert insert_into("users").columns(cols).add_row(row).build() is .Ok(_)
+}
+
+test "like literal escapes wildcards" {
+    let q = select("users").where_contains("name", "100%_\\").build()
+    match q {
+        .Ok(query) => {
+            assert query.sql() == "SELECT * FROM \"users\" WHERE \"name\" GLOB ?"
+            assert query.params().len() == 1
+            assert values_equal(query.params()[0], text("*100%_\\*"))
+        },
+        .Err(m) => assert m.is_empty(),
+    }
+    assert select("users").where_contains("name", "a\u{0}b").build() is .Err(_)
+    // Update/Delete share the WHERE surface.
+    assert update_table("users").set("age", int(1))
+        .where_contains("name", "x%").build() is .Ok(_)
+    assert delete_from("users").where_not_in("id", Vec.new<Value>()).build() is .Err(_)
+    assert delete_from("users").where_between("age", int(1), int(9)).build() is .Ok(_)
+}
+
+test "transaction depth is capped" {
+    provide { Sqlite } {
+        let conn = Connection.recording()
+        let i: u64 = 0
+        loop {
+            if i >= max_transaction_depth() { break }
+            assert conn.begin() is .Ok(_)
+            i = i + 1
+        }
+        assert conn.begin() is .Err(_)
+        loop {
+            if conn.transaction_depth() == 0 { break }
+            assert conn.rollback() is .Ok(_)
+        }
+        conn.close()
+    }
+}
+
+test "sqlite pin source id and compile options" {
+    provide { Sqlite } {
+        assert sqlite_version() == "3.55.0"
+        assert sqlite_source_id() == "2026-12-07 14:18:39 c63252be05c68d554991a6c822b67595ea358916c16f2c27d1c611000e56a985"
+        let conn = hard_open(":memory:")
+        let rows = match conn.query(query_make(
+            "PRAGMA compile_options", Vec.new<Value>())) {
+            .Ok(xs) => xs.clone(),
+            .Err(m) => {
+                assert m.is_empty()
+                Vec.new<Row>()
+            },
+        }
+        let options = ""
+        for row in rows {
+            match row.values()[0] {
+                .Text(v) => options.push(v.clone()),
+                _ => {},
+            }
+            options.push("\n")
+        }
+        assert options.contains("THREADSAFE=1")
+        assert options.contains("OMIT_LOAD_EXTENSION")
+        assert options.contains("DQS=0")
+        assert !options.contains("ENABLE_FTS5")
+        assert !options.contains("ENABLE_FTS4")
+        assert !options.contains("ENABLE_RTREE")
+        conn.close()
+    }
+}
+
+test "sqlite dqs typo column is an error not a literal" {
+    provide { Sqlite } {
+        let conn = hard_open("/tmp/bloodstack-orm-test-dqs.db")
+        let _ = conn.execute(hard_query(drop_table("users", true)))
+        assert conn.execute(hard_query(create_table("users")
+            .column(id_column("id")).column(text_column("role")).build(false))) is .Ok(_)
+        assert conn.execute(hard_query(insert_into("users")
+            .set("id", int(1)).set("role", text("rolee")).build())) is .Ok(_)
+        // With DQS on, "rolee" would be a string literal equal to
+        // the bound value and every row would match. It must error.
+        assert conn.query(hard_query(select("users")
+            .where_eq("rolee", text("rolee")).build())) is .Err(_)
+        assert conn.query(hard_query(select("users")
+            .column("rolee").build())) is .Err(_)
+        assert conn.query(hard_query(select("users")
+            .order_by("rolee", "asc").build())) is .Err(_)
+        // The real column still works.
+        match conn.query(hard_query(select("users")
+            .where_eq("role", text("rolee")).build())) {
+            .Ok(rows) => assert rows.len() == 1,
+            .Err(m) => assert m.is_empty(),
+        }
+        conn.close()
+    }
+}
+
+test "sqlite readonly open refuses writes and missing files" {
+    provide { Sqlite } {
+        let path = "/tmp/bloodstack-orm-test-readonly.db"
+        let conn = hard_open(path)
+        let _ = conn.execute(hard_query(drop_table("users", true)))
+        assert conn.execute(hard_query(create_table("users")
+            .column(id_column("id")).build(false))) is .Ok(_)
+        conn.close()
+
+        let ro = match Connection.open_readonly(path) {
+            .Ok(c) => move c,
+            .Err(m) => {
+                assert m.is_empty()
+                Connection.recording()
+            },
+        }
+        assert ro.driver_name() == "sqlite"
+        assert ro.execute(hard_query(insert_into("users")
+            .set("id", int(1)).build())) is .Err(_)
+        match ro.query(hard_query(select("users").count_query())) {
+            .Ok(rows) => assert rows.len() == 1,
+            .Err(m) => assert m.is_empty(),
+        }
+        ro.close()
+
+        // Missing file: error, and still missing afterwards.
+        match Connection.open_readonly("/tmp/bloodstack-orm-test-absent-xyz.db") {
+            .Err(_) => {},
+            .Ok(c) => { c.close(); assert false },
+        }
+        match Connection.open_readonly("/tmp/bloodstack-orm-test-absent-xyz.db") {
+            .Err(_) => {},
+            .Ok(c) => { c.close(); assert false },
+        }
+    }
+}
+
+test "sqlite history redacts params and hooks refuse" {
+    provide { Sqlite } {
+        let conn = hard_open("/tmp/bloodstack-orm-test-history.db")
+        let _ = conn.execute(hard_query(drop_table("users", true)))
+        assert conn.execute(hard_query(create_table("users")
+            .column(id_column("id")).column(text_column("secret")).build(false))) is .Ok(_)
+        assert conn.execute(hard_query(insert_into("users")
+            .set("id", int(1)).set("secret", text("hunter2-secret")).build())) is .Ok(_)
+        match conn.last_query() {
+            .Some(q) => {
+                assert !q.sql().contains("hunter2")
+                assert q.params().len() == 2
+                assert q.params()[1].is_null()
+            },
+            .None => assert false,
+        }
+        // Test hooks refuse on a real connection and change nothing.
+        assert !conn.fail_next("boom")
+        assert !conn.queue_result(9, 9)
+        assert !conn.queue_rows(Vec.new<Row>())
+        match conn.query(hard_query(select("users").count_query())) {
+            .Ok(rows) => assert rows[0].int("count") == .Some(1),
+            .Err(m) => assert m.is_empty(),
+        }
+        // rows_affected is not stale from the insert, and a query
+        // does not move last_insert_id.
+        assert conn.last_insert_id() == 1
+        match conn.execute(hard_query(select("users").count_query())) {
+            .Ok(res) => assert res.rows_affected == 0,
+            .Err(m) => assert m.is_empty(),
+        }
+        assert conn.last_insert_id() == 1
+        conn.close()
+    }
+}
+
+test "sqlite like contains matches literally" {
+    provide { Sqlite } {
+        let conn = hard_open("/tmp/bloodstack-orm-test-like.db")
+        let _ = conn.execute(hard_query(drop_table("notes", true)))
+        assert conn.execute(hard_query(create_table("notes")
+            .column(id_column("id")).column(text_column("body")).build(false))) is .Ok(_)
+        assert conn.execute(hard_query(insert_into("notes")
+            .set("id", int(1)).set("body", text("100%_done")).build())) is .Ok(_)
+        assert conn.execute(hard_query(insert_into("notes")
+            .set("id", int(2)).set("body", text("1000xdone")).build())) is .Ok(_)
+        match conn.query(hard_query(select("notes")
+            .where_contains("body", "100%_").build())) {
+            .Ok(rows) => {
+                assert rows.len() == 1
+                assert rows[0].int("id") == .Some(1)
+            },
+            .Err(m) => assert m.is_empty(),
+        }
+        conn.close()
+    }
+}
+
+test "sqlite applied is read only and empty checksum refused" {
+    provide { Sqlite } {
+        let path = "/tmp/bloodstack-orm-test-applied-ro.db"
+        let conn = hard_open(path)
+        let _ = conn.execute(hard_query(drop_table("users", true)))
+        let _ = conn.execute(hard_query(drop_table("schema_migrations", true)))
+        let migrator = Migrator.new().add(Migration.new(1, "create users")
+            .add_up(hard_query(create_table("users").column(id_column("id")).build(false)))
+            .add_down(hard_query(drop_table("users", false))))
+        // applied() on a fresh database: empty, and creates nothing.
+        match migrator.applied(mut conn) {
+            .Ok(rows) => assert rows.is_empty(),
+            .Err(m) => assert m.is_empty(),
+        }
+        match conn.query(query_make(
+            "SELECT COUNT(*) AS \"count\" FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'",
+            Vec.new<Value>())) {
+            .Ok(rows) => assert rows[0].int("count") == .Some(0),
+            .Err(m) => assert m.is_empty(),
+        }
+        assert migrator.apply(mut conn) is .Ok(_)
+        // Tamper: empty the checksum. The column already existed, so
+        // this is not legacy and must be refused, never backfilled.
+        assert conn.execute(hard_query(update_table("schema_migrations")
+            .set("checksum", text("")).where_eq("version", int(1)).build())) is .Ok(_)
+        assert migrator.apply(mut conn) is .Err(_)
+        assert migrator.applied(mut conn) is .Err(_)
+        // Malformed checksum is refused too.
+        assert conn.execute(hard_query(update_table("schema_migrations")
+            .set("checksum", text("blake3:not-hex")).where_eq("version", int(1)).build())) is .Ok(_)
+        assert migrator.apply(mut conn) is .Err(_)
+        conn.close()
+    }
+}
+
+test "sqlite model pk change and lost update refused" {
+    provide { Sqlite } {
+        let conn = hard_open("/tmp/bloodstack-orm-test-model-guard.db")
+        let _ = conn.execute(hard_query(drop_table("users", true)))
+        assert conn.execute(hard_query(create_table("users")
+            .column(id_column("id").autoincrement())
+            .column(text_column("name")).build(false))) is .Ok(_)
+        let users = Model.new("users", "id").column("name", true)
+        let ana = users.new_record()
+        ana.set("name", text("Ana"))
+        assert users.save(mut conn, mut ana) is .Ok(_)
+        // Changing the PK of a persisted record is refused.
+        ana.set("id", int(99))
+        ana.set("name", text("Ana Maria"))
+        assert users.save(mut conn, mut ana) is .Err(_)
+        ana.set("id", int(1))
+        // Delete the row behind the record's back: save must fail.
+        assert conn.execute(hard_query(delete_from("users")
+            .where_eq("id", int(1)).build())) is .Ok(_)
+        ana.set("name", text("Ghost"))
+        assert users.save(mut conn, mut ana) is .Err(_)
+        assert users.destroy(mut conn, mut ana) is .Err(_)
+        conn.close()
+    }
+}
+
+test "sqlite close in transaction rolls back" {
+    provide { Sqlite } {
+        let path = "/tmp/bloodstack-orm-test-close-tx.db"
+        let conn = hard_open(path)
+        let _ = conn.execute(hard_query(drop_table("users", true)))
+        assert conn.execute(hard_query(create_table("users")
+            .column(id_column("id")).build(false))) is .Ok(_)
+        assert conn.begin() is .Ok(_)
+        assert conn.execute(hard_query(insert_into("users")
+            .set("id", int(1)).build())) is .Ok(_)
+        conn.close()
+        let again = hard_open(path)
+        match again.query(hard_query(select("users").count_query())) {
+            .Ok(rows) => assert rows[0].int("count") == .Some(0),
+            .Err(m) => assert m.is_empty(),
+        }
+        again.close()
+    }
+}
+
+test "wave3 distinct-from ne-or-null and redacted debug" {
+    let q = hard_query(select("users")
+        .where_distinct_from("role", text("admin"))
+        .where_ne_or_null("name", text("Ana")).build())
+    assert q.sql.contains("\"role\" IS NOT ?")
+    assert q.sql.contains("(\"name\" != ? OR \"name\" IS NULL)")
+    // debug() never carries values; the unsafe variant does.
+    let secret = hard_query(select("users")
+        .where_eq("token", text("s3cr3t-value")).build())
+    assert !secret.debug().contains("s3cr3t-value")
+    assert secret.debug_unsafe_with_params().contains("s3cr3t-value")
+    assert update_table("users").set("name", text("x"))
+        .where_not_distinct_from("role", sql_null()).build() is .Ok(_)
+    assert delete_from("users")
+        .where_ne_or_null("role", sql_null()).build() is .Err(_)
+    // Duplicate migration names are refused before any SQL runs.
+    let dup = Migrator.new()
+        .add(Migration.new(1, "same").add_up(hard_query(
+            create_table("a").column(id_column("id")).build(false))))
+        .add(Migration.new(2, "same").add_up(hard_query(
+            create_table("b").column(id_column("id")).build(false))))
+    assert dup.pending(Vec.new<i64>()) is .Err(_)
+    // Checksum is stable, well-formed, and the fk flag is hashed.
+    let mig = Migration.new(1, "create users").add_up(hard_query(
+        create_table("users").column(id_column("id")).build(false)))
+    assert mig.checksum() == mig.checksum()
+    assert mig.checksum().starts_with("blake3:")
+    assert mig.checksum().len() == 71
+    let plain_checksum = mig.checksum()
+    assert mig.foreign_keys_off().checksum() != plain_checksum
+}
+
+test "wave3 count exists honor limit and typed pragmas" {
+    provide { Sqlite } {
+        let conn = hard_open(":memory:")
+        assert conn.execute(hard_query(create_table("users")
+            .column(id_column("id")).column(text_column("role"))
+            .build(false))) is .Ok(_)
+        let i: i64 = 1
+        loop {
+            if i > 3 { break }
+            assert conn.execute(hard_query(insert_into("users")
+                .set("id", int(i)).set("role", text("r${i}")).build())) is .Ok(_)
+            i = i + 1
+        }
+        // count wraps the select: limit caps the count.
+        match conn.query(hard_query(select("users").limit(2).count_query())) {
+            .Ok(rows) => assert rows[0].int("count") == .Some(2),
+            .Err(m) => assert m.is_empty(),
+        }
+        assert select("users").limit(0).exists_query() is .Err(_)
+        match conn.query(hard_query(select("users").offset(10).exists_query())) {
+            .Ok(rows) => assert rows[0].int("exists") == .Some(0),
+            .Err(m) => assert m.is_empty(),
+        }
+        match conn.query(hard_query(select("users").exists_query())) {
+            .Ok(rows) => assert rows[0].int("exists") == .Some(1),
+            .Err(m) => assert m.is_empty(),
+        }
+        // Typed pragmas read actual values; FK toggle refuses in tx.
+        assert conn.foreign_keys() == .Ok(true)
+        assert conn.journal_mode() == .Ok("memory")
+        assert conn.busy_timeout() == .Ok(5000)
+        assert conn.set_user_version(7) == .Ok(7)
+        assert conn.user_version() == .Ok(7)
+        assert conn.integrity_check() == .Ok(["ok"])
+        assert conn.foreign_key_check() == .Ok(Vec.new<str>())
+        assert conn.begin() is .Ok(_)
+        assert conn.set_foreign_keys(false) is .Err(_)
+        assert conn.rollback() is .Ok(_)
+        assert conn.set_foreign_keys(false) == .Ok(false)
+        assert conn.set_foreign_keys(true) == .Ok(true)
+        conn.close()
+    }
+}
+
+test "wave3 foreign-keys-off migration rebuild" {
+    provide { Sqlite } {
+        let path = "/tmp/bloodstack-orm-test-fk-rebuild.db"
+        let conn = hard_open(path)
+        let _ = conn.execute(hard_query(drop_table("child", true)))
+        let _ = conn.execute(hard_query(drop_table("parent", true)))
+        let _ = conn.execute(hard_query(drop_table("schema_migrations", true)))
+        let migrator = Migrator.new()
+            .add(Migration.new(1, "create parent child")
+                .add_up(hard_query(create_table("parent")
+                    .column(id_column("id")).build(false)))
+                .add_up(hard_query(create_table("child")
+                    .column(id_column("id"))
+                    .column(int_column("parent_id"))
+                    .foreign_key("parent_id", "parent", "id", "CASCADE")
+                    .build(false))))
+            .add(Migration.new(2, "rebuild parent").foreign_keys_off()
+                .add_up(hard_query(create_table("parent_new")
+                    .column(id_column("id"))
+                    .column(text_column("label")).build(false)))
+                .add_up(query_make(
+                    "INSERT INTO \"parent_new\" (\"id\") SELECT \"id\" FROM \"parent\"",
+                    Vec.new<Value>()))
+                .add_up(hard_query(drop_table("parent", false)))
+                .add_up(query_make(
+                    "ALTER TABLE \"parent_new\" RENAME TO \"parent\"",
+                    Vec.new<Value>())))
+        match migrator.apply(mut conn) {
+            .Ok(done) => assert done.len() == 2,
+            .Err(m) => assert m.is_empty(),
+        }
+        // FK enforcement is back on after the run.
+        assert conn.foreign_keys() == .Ok(true)
+        assert conn.foreign_key_check() == .Ok(Vec.new<str>())
+        conn.close()
+    }
+}
+
+// ---------- differential review lane ----------
+// Each test names the attack it closes; every one failed against
+// the pre-fix code (probe-verified) except the IN-bound checks,
+// which pin existing caps beside the new ones.
+
+test "diff empty not-in cannot satisfy update delete where guard" {
+    // Empty NOT IN renders 1 = 1: as the only WHERE it deleted /
+    // updated every row without allow_all_rows(), and after an OR
+    // it poisoned the whole clause.
+    assert delete_from("users").where_not_in("id", Vec.new<Value>()).build() is .Err(_)
+    assert update_table("users").set("age", int(1))
+        .where_not_in("id", Vec.new<Value>()).build() is .Err(_)
+    assert delete_from("users").where_not_in("id", Vec.new<Value>())
+        .or_where_eq("id", int(1)).build() is .Err(_)
+    assert delete_from("users").where_eq("id", int(1))
+        .where_not_in("id", Vec.new<Value>()).build() is .Err(_)
+    // Select keeps the vacuous-truth form; empty IN stays 1 = 0
+    // everywhere; explicit allow_all_rows() still opts in.
+    assert select("users").where_not_in("id", Vec.new<Value>()).build() is .Ok(_)
+    assert delete_from("users").where_in("id", Vec.new<Value>()).build() is .Ok(_)
+    assert delete_from("users").allow_all_rows().build() is .Ok(_)
+    let one = Vec.new<Value>()
+    one.push(int(1))
+    assert delete_from("users").where_not_in("id", one).build() is .Ok(_)
+}
+
+test "diff like literal is case sensitive glob" {
+    provide { Sqlite } {
+        let conn = hard_open(":memory:")
+        assert conn.execute(hard_query(create_table("notes")
+            .column(id_column("id")).column(text_column("body")).build(false))) is .Ok(_)
+        assert conn.execute(hard_query(insert_into("notes")
+            .set("id", int(1)).set("body", text("Admin [root] *token?")).build())) is .Ok(_)
+        assert conn.execute(hard_query(insert_into("notes")
+            .set("id", int(2)).set("body", text("admin [root] *token?")).build())) is .Ok(_)
+        // Literal family: case must match, GLOB metacharacters in
+        // the argument match only themselves.
+        match conn.query(hard_query(select("notes")
+            .where_contains("body", "admin").build())) {
+            .Ok(rows) => {
+                assert rows.len() == 1
+                assert rows[0].int("id") == .Some(2)
+            },
+            .Err(m) => assert m.is_empty(),
+        }
+        match conn.query(hard_query(select("notes")
+            .where_contains("body", "[root] *token?").build())) {
+            .Ok(rows) => assert rows.len() == 2,
+            .Err(m) => assert m.is_empty(),
+        }
+        match conn.query(hard_query(select("notes")
+            .where_like_literal("body", "Admin [root] *token?").build())) {
+            .Ok(rows) => assert rows.len() == 1,
+            .Err(m) => assert m.is_empty(),
+        }
+        // Raw where_like keeps SQLite LIKE case-insensitivity.
+        match conn.query(hard_query(select("notes")
+            .where_like("body", "%admin%").build())) {
+            .Ok(rows) => assert rows.len() == 2,
+            .Err(m) => assert m.is_empty(),
+        }
+        conn.close()
+    }
+}
+
+test "diff case variant duplicate identifiers rejected" {
+    // SQLite folds identifier case: naming both spellings silently
+    // kept one value (insert id/ID, update x/X) or made result
+    // columns ambiguous (select id/ID).
+    assert insert_into("users").set("id", int(1)).set("ID", int(99)).build() is .Err(_)
+    let cols = Vec.new<str>()
+    cols.push("id")
+    cols.push("ID")
+    assert insert_into("users").columns(cols).build() is .Err(_)
+    assert update_table("users").set("age", int(1)).set("AGE", int(2))
+        .where_eq("id", int(1)).build() is .Err(_)
+    assert select("users").column("id").column("ID").build() is .Err(_)
+    assert select("users").column("id").aggregate("COUNT", "*", "ID").build() is .Err(_)
+    assert select("users").column("*").column("id").build() is .Err(_)
+    assert select("users").column("id").column("*").build() is .Err(_)
+    assert select("users").column("users.*").column("users.id").build() is .Err(_)
+    assert select("users").column("users.*").column("id").build() is .Err(_)
+    assert select("users").column("users.*").column("posts.id").build() is .Ok(_)
+    assert select("users").order_by("id", "asc").order_by("ID", "desc").build() is .Err(_)
+    assert select("users").group_by("age").group_by("AGE").build() is .Err(_)
+    assert select("users").join("users", "users.id", "users.id").build() is .Err(_)
+    assert select("posts").join("users", "posts.user_id", "users.id")
+        .join("USERS", "posts.user_id", "users.id").build() is .Err(_)
+    assert create_table("t").column(id_column("id")).column(int_column("ID"))
+        .build(false) is .Err(_)
+    assert create_index("idx", "users", cols, false, false) is .Err(_)
+    let dup = Vec.new<str>()
+    dup.push("id")
+    dup.push("id")
+    assert insert_into("users").set("id", int(1))
+        .on_conflict_do_nothing(dup).build() is .Err(_)
+    let one = Vec.new<str>()
+    one.push("id")
+    let upd = Vec.new<str>()
+    upd.push("name")
+    upd.push("NAME")
+    assert insert_into("users").set("id", int(1)).set("name", text("a"))
+        .on_conflict_do_update(one, upd).build() is .Err(_)
+    let ret = Vec.new<str>()
+    ret.push("id")
+    ret.push("ID")
+    assert delete_from("users").where_eq("id", int(1)).returning(ret).build() is .Err(_)
+    // paginate offset obeys max_offset like offset() does.
+    assert select("users").paginate(100000, 1000).build() is .Err(_)
+    assert select("users").paginate(10001, 1000).build() is .Ok(_)
+    assert select("users").paginate(10002, 1000).build() is .Err(_)
+}
+
+test "diff in list bounds and insert param product" {
+    let many = Vec.new<Value>()
+    let i: i64 = 0
+    loop {
+        if i > max_in_values().to_i64() { break }
+        many.push(int(i))
+        i = i + 1
+    }
+    assert select("users").where_in("id", many).build() is .Err(_)
+    assert select("users").where_in("id", Vec.new<Value>()).build() is .Ok(_)
+    // Eager loading with no parents is an empty IN, not an error
+    // and not an unfiltered scan.
+    let rel = has_many("users", "posts", "user_id", "id")
+    match rel.eager_query(Vec.new<Value>()) {
+        .Ok(q) => assert q.sql().contains("1 = 0"),
+        .Err(m) => assert m.is_empty(),
+    }
+    // Insert parameter product is refused before rendering.
+    let names = Vec.new<str>()
+    let c: u64 = 0
+    loop {
+        if c >= 100 { break }
+        names.push("c${c}")
+        c = c + 1
+    }
+    let ins = insert_into("wide").columns(names)
+    let r: u64 = 0
+    loop {
+        if r >= 400 { break }
+        let row = Vec.new<Value>()
+        let k: u64 = 0
+        loop {
+            if k >= 100 { break }
+            row.push(int(1))
+            k = k + 1
+        }
+        ins = ins.add_row(row)
+        r = r + 1
+    }
+    match ins.build() {
+        .Err(m) => assert m.contains("insert parameter count exceeds"),
+        .Ok(_) => assert false,
+    }
+}
+
+test "diff model timestamps and pk never fillable" {
+    // Declared fillable before with_timestamps(): stripped.
+    let users = Model.new("users", "id")
+        .column("name", true).column("created_at", true).column("updated_at", true)
+        .with_timestamps()
+    assert !users.is_fillable("created_at")
+    assert !users.is_fillable("updated_at")
+    assert !users.is_fillable("id")
+    assert !users.is_fillable("ID")
+    let r = users.new_record()
+    let vals = Map.new<str, Value>()
+    vals.insert("created_at", text("1970-01-01"))
+    vals.insert("id", int(99))
+    vals.insert("name", text("Ana"))
+    assert users.fill(mut r, vals) == 1
+    assert !r.has("created_at")
+    assert !r.has("id")
+    // Declared after with_timestamps(): duplicate, model refuses.
+    let late = Model.new("users", "id").with_timestamps().column("created_at", true)
+    assert late.insert_query(late.new_record()) is .Err(_)
+    // Case-variant model columns are duplicates; pk declaration
+    // is a no-op, its case variant is a duplicate.
+    let dup = Model.new("users", "id").column("name", true).column("NAME", true)
+    assert dup.insert_query(dup.new_record()) is .Err(_)
+    let pk = Model.new("users", "id").column("id", true).column("id", true)
+        .column("name", true)
+    assert !pk.is_fillable("id")
+    let pr = pk.new_record()
+    pr.set("name", text("Ana"))
+    assert pk.insert_query(pr) is .Ok(_)
+    let pk_case = Model.new("users", "id").column("ID", true)
+    assert pk_case.insert_query(pk_case.new_record()) is .Err(_)
+    // fill() does not accept or count invalid values.
+    let bad = Map.new<str, Value>()
+    bad.insert("name", float(0.0 / 0.0))
+    let r2 = users.new_record()
+    assert users.fill(mut r2, bad) == 0
+    assert !r2.has("name")
+    // insert_query refuses unknown dirty columns like update does.
+    let r3 = users.new_record()
+    r3.set("name", text("Ana"))
+    r3.set("is_admin", boolean(true))
+    assert users.insert_query(r3) is .Err(_)
+}
+
+test "diff sqlite auto rollback desync refuses durable write" {
+    provide { Sqlite } {
+        let conn = hard_open(":memory:")
+        // Table definition this package cannot create: a conflict
+        // rolls the WHOLE transaction back inside SQLite.
+        assert conn.execute(query_make(
+            "CREATE TABLE \"t\" (\"id\" INTEGER PRIMARY KEY, \"v\" TEXT UNIQUE ON CONFLICT ROLLBACK)",
+            Vec.new<Value>())) is .Ok(_)
+        assert conn.execute(hard_query(insert_into("t")
+            .set("id", int(1)).set("v", text("a")).build())) is .Ok(_)
+        assert conn.begin() is .Ok(_)
+        assert conn.execute(hard_query(insert_into("t")
+            .set("id", int(2)).set("v", text("b")).build())) is .Ok(_)
+        assert conn.begin() is .Ok(_)
+        assert conn.transaction_depth() == 2
+        // The conflicting statement ends the transaction in
+        // SQLite; depth must reset immediately, not stay 2 while
+        // later writes commit in autocommit.
+        match conn.execute(hard_query(insert_into("t")
+            .set("id", int(3)).set("v", text("a")).build())) {
+            .Err(m) => assert m.contains("desync"),
+            .Ok(_) => assert false,
+        }
+        assert conn.transaction_depth() == 0
+        assert !conn.in_transaction()
+        assert conn.rollback() is .Err(_)
+        match conn.query(hard_query(select("t").order_by("id", "asc").build())) {
+            .Ok(rows) => {
+                assert rows.len() == 1
+                assert rows[0].int("id") == .Some(1)
+            },
+            .Err(m) => assert m.is_empty(),
+        }
+        // A transaction SQLite is in but this connection did not
+        // begin: statements refuse to join it; rollback() adopts
+        // and rolls it back, then normal work resumes.
+        assert conn.execute(query_make("BEGIN", Vec.new<Value>())) is .Ok(_)
+        assert conn.execute(hard_query(insert_into("t")
+            .set("id", int(4)).set("v", text("d")).build())) is .Err(_)
+        assert conn.rollback() is .Ok(_)
+        assert conn.execute(hard_query(insert_into("t")
+            .set("id", int(4)).set("v", text("d")).build())) is .Ok(_)
+        conn.close()
+    }
+}
+
+test "diff migrator rollback foreign-keys-off rebuild preserves child" {
+    provide { Sqlite } {
+        let conn = hard_open(":memory:")
+        let v1 = Migration.new(1, "create parent child")
+            .add_up(hard_query(create_table("parent").column(id_column("id")).build(false)))
+            .add_up(hard_query(create_table("child").column(id_column("id"))
+                .column(int_column("parent_id"))
+                .foreign_key("parent_id", "parent", "id", "CASCADE").build(false)))
+            .add_down(hard_query(drop_table("child", false)))
+            .add_down(hard_query(drop_table("parent", false)))
+        let v2 = Migration.new(2, "rebuild parent").foreign_keys_off()
+            .add_up(hard_query(create_table("parent_new").column(id_column("id"))
+                .column(text_column("label")).build(false)))
+            .add_up(query_make(
+                "INSERT INTO \"parent_new\" (\"id\") SELECT \"id\" FROM \"parent\"",
+                Vec.new<Value>()))
+            .add_up(hard_query(drop_table("parent", false)))
+            .add_up(query_make(
+                "ALTER TABLE \"parent_new\" RENAME TO \"parent\"",
+                Vec.new<Value>()))
+            .add_down(hard_query(create_table("parent_old").column(id_column("id")).build(false)))
+            .add_down(query_make(
+                "INSERT INTO \"parent_old\" (\"id\") SELECT \"id\" FROM \"parent\"",
+                Vec.new<Value>()))
+            .add_down(hard_query(drop_table("parent", false)))
+            .add_down(query_make(
+                "ALTER TABLE \"parent_old\" RENAME TO \"parent\"",
+                Vec.new<Value>()))
+        let migrator = Migrator.new().add(v1).add(v2)
+        assert migrator.apply(mut conn) is .Ok(_)
+        assert conn.execute(hard_query(insert_into("parent").set("id", int(1)).build())) is .Ok(_)
+        assert conn.execute(hard_query(insert_into("child")
+            .set("id", int(1)).set("parent_id", int(1)).build())) is .Ok(_)
+        // Rollback of the rebuild must run FK-off like apply did;
+        // with FK on, DROP TABLE parent cascade-deleted the child.
+        match migrator.rollback_last(mut conn) {
+            .Ok(v) => assert v == .Some(2),
+            .Err(m) => assert m.is_empty(),
+        }
+        assert conn.foreign_keys() == .Ok(true)
+        match conn.query(hard_query(select("child").count_query())) {
+            .Ok(rows) => assert rows[0].int("count") == .Some(1),
+            .Err(m) => assert m.is_empty(),
+        }
+        match migrator.applied(mut conn) {
+            .Ok(rows) => assert rows.len() == 1,
+            .Err(m) => assert m.is_empty(),
+        }
+        conn.close()
+    }
+}
+
+test "diff result names returning star empty contains hydrate pk" {
+    assert select("users").column("users.id").column("posts.id").build() is .Err(_)
+    assert select("users").column("users.id").aggregate("COUNT", "*", "id").build() is .Err(_)
+    let ret = Vec.new<str>()
+    ret.push("*")
+    ret.push("id")
+    assert insert_into("users").set("id", int(1)).returning(ret).build() is .Err(_)
+    let ret2 = Vec.new<str>()
+    ret2.push("id")
+    ret2.push("*")
+    assert delete_from("users").where_eq("id", int(1)).returning(ret2).build() is .Err(_)
+    // Empty contains literal matches every non-NULL row.
+    assert delete_from("users").where_contains("name", "").build() is .Err(_)
+    assert update_table("users").set("age", int(1)).where_contains("name", "").build() is .Err(_)
+    assert select("users").where_contains("name", "").build() is .Ok(_)
+    // Hydrate: a later duplicate id/ID cannot overwrite the pk.
+    let users = Model.new("users", "id").column("name", true)
+    let cols = Vec.new<str>()
+    cols.push("id")
+    cols.push("ID")
+    cols.push("name")
+    let vals = Vec.new<Value>()
+    vals.push(int(1))
+    vals.push(int(99))
+    vals.push(text("Ana"))
+    let r = users.hydrate(Row.new(cols, vals))
+    assert r.int("id") == .Some(1)
+    assert !r.has("ID")
+}
+
+// ---------- differential review lane, round 2 ----------
+// limit/offset repeat, SELECT * join duplicates, has_many
+// truncation, FK-off window, where_like tautology. Each test
+// failed against the pre-fix code (probe-verified).
+
+test "diff limit offset paginate repeat refused" {
+    // A second call silently replaced the first: a bound set by
+    // one layer could be widened by a later chained call.
+    assert select("users").limit(10).limit(10000).build() is .Err(_)
+    assert select("users").limit(10).limit(10).build() is .Err(_)
+    assert select("users").offset(5).offset(0).build() is .Err(_)
+    assert select("users").paginate(2, 10).limit(10000).build() is .Err(_)
+    assert select("users").paginate(2, 10).offset(0).build() is .Err(_)
+    assert select("users").limit(10).paginate(1, 1000).build() is .Err(_)
+    assert select("users").offset(5).paginate(1, 10).build() is .Err(_)
+    assert select("users").paginate(1, 10).paginate(2, 10).build() is .Err(_)
+    // Distinct clauses still compose.
+    assert select("users").limit(10).offset(5).build() is .Ok(_)
+    assert select("users").offset(5).limit(10).build() is .Ok(_)
+    assert select("users").paginate(2, 10).build() is .Ok(_)
+}
+
+test "diff select star join duplicate refused" {
+    // SELECT * across a join duplicates result names (both "id"s)
+    // and Row.get/hydrate silently keep the first.
+    assert select("posts").join("users", "users.id", "posts.user_id").build() is .Err(_)
+    assert select("posts").left_join("users", "users.id", "posts.user_id").build() is .Err(_)
+    assert select("posts").column("*").join("users", "users.id", "posts.user_id").build() is .Err(_)
+    assert select("posts").join("users", "users.id", "posts.user_id").column("*").build() is .Err(_)
+    assert select("posts").column("posts.*").column("users.*")
+        .join("users", "users.id", "posts.user_id").build() is .Err(_)
+    assert select("posts").join("users", "users.id", "posts.user_id").count_query() is .Err(_)
+    // Explicit columns, and one table.* (many_to_many shape), stay legal.
+    assert select("posts").column("posts.id").column("users.name")
+        .join("users", "users.id", "posts.user_id").build() is .Ok(_)
+    assert select("posts").column("posts.*")
+        .join("users", "users.id", "posts.user_id").build() is .Ok(_)
+    assert select("posts").build() is .Ok(_)
+}
+
+test "diff where like percent tautology cannot satisfy update delete guard" {
+    // "%"/"%%" (empty search term in "%${term}%") matches every
+    // non-NULL row, via where_like and via where_op alike.
+    assert delete_from("users").where_like("name", "%").build() is .Err(_)
+    assert delete_from("users").where_like("name", "%%").build() is .Err(_)
+    assert update_table("users").set("age", int(1)).where_like("name", "%").build() is .Err(_)
+    assert delete_from("users").where_op("name", "LIKE", text("%")).build() is .Err(_)
+    assert update_table("users").set("age", int(1))
+        .where_op("name", "LIKE", text("%%%")).build() is .Err(_)
+    // SELECT keeps raw LIKE semantics; selective patterns and
+    // NOT LIKE stay legal in guarded clauses.
+    assert select("users").where_like("name", "%").build() is .Ok(_)
+    assert delete_from("users").where_like("name", "%a%").build() is .Ok(_)
+    assert delete_from("users").where_like("name", "%_%").build() is .Ok(_)
+    assert delete_from("users").where_op("name", "NOT LIKE", text("%")).build() is .Ok(_)
+}
+
+test "diff fk off window orphan surfaces on re-enable" {
+    provide { Sqlite } {
+        let conn = hard_open(":memory:")
+        assert conn.execute(hard_query(create_table("parent")
+            .column(id_column("id")).build(false))) is .Ok(_)
+        assert conn.execute(hard_query(create_table("child")
+            .column(id_column("id")).column(int_column("parent_id"))
+            .foreign_key("parent_id", "parent", "id", "CASCADE")
+            .build(false))) is .Ok(_)
+        assert conn.set_foreign_keys(false) == .Ok(false)
+        assert conn.execute(hard_query(insert_into("child")
+            .set("id", int(1)).set("parent_id", int(999)).build())) is .Ok(_)
+        // Re-enabling used to return Ok and seal the orphan in.
+        match conn.set_foreign_keys(true) {
+            .Err(m) => assert m.contains("violation"),
+            .Ok(_) => assert false,
+        }
+        // Enforcement is ON despite the error; fixing the orphan
+        // makes the next enable clean.
+        assert conn.foreign_keys() == .Ok(true)
+        assert conn.execute(hard_query(delete_from("child")
+            .where_eq("id", int(1)).build())) is .Ok(_)
+        assert conn.set_foreign_keys(true) == .Ok(true)
+        assert conn.foreign_key_check() == .Ok(Vec.new<str>())
+        conn.close()
+    }
+}
+
+test "diff fk window opens only for pending migration" {
+    provide { Sqlite } {
+        let conn = hard_open(":memory:")
+        let v1 = Migration.new(1, "create parent child").foreign_keys_off()
+            .add_up(hard_query(create_table("parent").column(id_column("id")).build(false)))
+            .add_up(hard_query(create_table("child").column(id_column("id"))
+                .column(int_column("parent_id"))
+                .foreign_key("parent_id", "parent", "id", "CASCADE").build(false)))
+            .add_down(hard_query(drop_table("child", false)))
+            .add_down(hard_query(drop_table("parent", false)))
+        let v2 = Migration.new(2, "delete parent")
+            .add_up(hard_query(delete_from("parent").where_eq("id", int(1)).build()))
+            .add_down(hard_query(insert_into("parent").set("id", int(1)).build()))
+        assert Migrator.new().add(v1.clone()).apply(mut conn) is .Ok(_)
+        assert conn.execute(hard_query(insert_into("parent").set("id", int(1)).build())) is .Ok(_)
+        assert conn.execute(hard_query(insert_into("child")
+            .set("id", int(1)).set("parent_id", int(1)).build())) is .Ok(_)
+        // v2 is a normal migration: it must run FK-on so the
+        // parent delete CASCADEs. The old code opened the FK-off
+        // window because v1's definition carries the flag, so v2
+        // orphaned the child and the whole run rolled back.
+        match Migrator.new().add(v1.clone()).add(v2.clone()).apply(mut conn) {
+            .Ok(done) => assert done.len() == 1,
+            .Err(m) => assert m.is_empty(),
+        }
+        assert conn.foreign_keys() == .Ok(true)
+        match conn.query(hard_query(select("child").count_query())) {
+            .Ok(rows) => assert rows[0].int("count") == .Some(0),
+            .Err(m) => assert m.is_empty(),
+        }
+        conn.close()
+    }
+}
+
+test "diff fk window opens only for highest rollback" {
+    provide { Sqlite } {
+        let conn = hard_open(":memory:")
+        let v1 = Migration.new(1, "create parent child").foreign_keys_off()
+            .add_up(hard_query(create_table("parent").column(id_column("id")).build(false)))
+            .add_up(hard_query(create_table("child").column(id_column("id"))
+                .column(int_column("parent_id"))
+                .foreign_key("parent_id", "parent", "id", "CASCADE").build(false)))
+            .add_down(hard_query(drop_table("child", false)))
+            .add_down(hard_query(drop_table("parent", false)))
+        let v2 = Migration.new(2, "seed parent")
+            .add_up(hard_query(insert_into("parent").set("id", int(1)).build()))
+            .add_down(hard_query(delete_from("parent").where_eq("id", int(1)).build()))
+        let migrator = Migrator.new().add(v1).add(v2)
+        assert migrator.apply(mut conn) is .Ok(_)
+        assert conn.execute(hard_query(insert_into("child")
+            .set("id", int(1)).set("parent_id", int(1)).build())) is .Ok(_)
+        // Rolling back normal v2 must run FK-on (CASCADE), even
+        // though older v1 carries foreign_keys_off.
+        match migrator.rollback_last(mut conn) {
+            .Ok(v) => assert v == .Some(2),
+            .Err(m) => assert m.is_empty(),
+        }
+        assert conn.foreign_keys() == .Ok(true)
+        match conn.query(hard_query(select("child").count_query())) {
+            .Ok(rows) => assert rows[0].int("count") == .Some(0),
+            .Err(m) => assert m.is_empty(),
+        }
+        conn.close()
+    }
+}
+
+test "diff has many load truncation refused" {
+    provide { Sqlite } {
+        let conn = hard_open(":memory:")
+        assert conn.execute(hard_query(create_table("posts")
+            .column(id_column("id")).column(int_column("user_id"))
+            .build(false))) is .Ok(_)
+        assert conn.execute(query_make(
+            "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 10001) INSERT INTO \"posts\" (\"id\", \"user_id\") SELECT n, 7 FROM seq",
+            Vec.new<Value>())) is .Ok(_)
+        let rel = has_many("users", "posts", "user_id", "id")
+        // 10001 children: load/eager/all refuse instead of
+        // returning a silent 10000-row prefix.
+        match rel.load(mut conn, int(7)) {
+            .Err(m) => assert m.contains("truncation"),
+            .Ok(_) => assert false,
+        }
+        assert conn.transaction_depth() == 0
+        let keys = Vec.new<Value>()
+        keys.push(int(7))
+        assert rel.load_eager(mut conn, keys.clone()) is .Err(_)
+        let posts = Model.new("posts", "id").column("user_id", true)
+        assert posts.all(mut conn) is .Err(_)
+        // has_one with many matches is an error, not an arbitrary row.
+        assert has_one("users", "posts", "user_id", "id").load(mut conn, int(7)) is .Err(_)
+        // Exactly at the cap is success.
+        assert conn.execute(hard_query(delete_from("posts")
+            .where_eq("id", int(10001)).build())) is .Ok(_)
+        match rel.load(mut conn, int(7)) {
+            .Ok(rows) => assert rows.len() == 10000,
+            .Err(m) => assert m.is_empty(),
+        }
+        match rel.load_eager(mut conn, keys) {
+            .Ok(rows) => assert rows.len() == 10000,
+            .Err(m) => assert m.is_empty(),
+        }
+        match posts.all(mut conn) {
+            .Ok(records) => assert records.len() == 10000,
+            .Err(m) => assert m.is_empty(),
+        }
+        // Inside a caller's transaction the probe shares its snapshot.
+        assert conn.begin() is .Ok(_)
+        match rel.load(mut conn, int(7)) {
+            .Ok(rows) => assert rows.len() == 10000,
+            .Err(m) => assert m.is_empty(),
+        }
+        assert conn.rollback() is .Ok(_)
+        conn.close()
+    }
+}

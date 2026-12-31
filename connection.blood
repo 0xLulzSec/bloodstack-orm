@@ -14,7 +14,13 @@ namespace bloodstack_orm
 //
 // Running SQL carries `needs { Sqlite }` even on the recording
 // driver, so swapping drivers never changes a call site's effects.
-// The program root provides the service once: provide { Sqlite }.
+// The service is private to this package; the program root provides
+// the public layer once: provide { bloodstack_orm.SqliteLive }.
+//
+// Connection is linear: it cannot be copied or cloned, and close()
+// consumes it. That is what makes double-close and use-after-close
+// compile errors instead of use-after-free on the raw sqlite3
+// handle — there is only ever one owner of the handle.
 
 pub struct ExecResult {
     pub rows_affected: u64
@@ -25,7 +31,7 @@ pub fn ExecResult.new(rows_affected: u64, last_insert_id: i64) -> ExecResult {
     ExecResult { rows_affected: rows_affected, last_insert_id: last_insert_id }
 }
 
-pub struct Connection {
+pub linear struct Connection {
     priv driver: str
     priv db: u64
     priv path: str
@@ -38,6 +44,8 @@ pub struct Connection {
     priv fail_message: str
     priv last_insert_id: i64
     priv history_dropped: u64
+    priv savepoints: Vec<str>
+    priv sp_counter: u64
 }
 
 pub fn Connection.recording() -> Connection {
@@ -54,6 +62,8 @@ pub fn Connection.recording() -> Connection {
         fail_message: "",
         last_insert_id: 0,
         history_dropped: 0,
+        savepoints: Vec.new<str>(),
+        sp_counter: 0,
     }
 }
 
@@ -61,7 +71,18 @@ pub fn Connection.recording() -> Connection {
 // or ":memory:". Foreign keys are enforced and the journal is WAL;
 // see sqlite_open in sqlite.blood for the full pragma set.
 pub fn Connection.open(path: str) -> Result<Connection, str> needs { Sqlite } {
-    let opened = sqlite_open(path)
+    Connection.open_mode(path, false)
+}
+
+// Open an existing database read-only: the file must already exist
+// (nothing is created), writes fail, and no WAL switch is forced.
+// Migrations and models that write will fail on this connection.
+pub fn Connection.open_readonly(path: str) -> Result<Connection, str> needs { Sqlite } {
+    Connection.open_mode(path, true)
+}
+
+priv fn Connection.open_mode(path: str, readonly: bool) -> Result<Connection, str> needs { Sqlite } {
+    let opened = sqlite_open(path, readonly)
     match opened {
         .Err(m) => .Err(m),
         .Ok(handle) => .Ok(Connection {
@@ -77,18 +98,30 @@ pub fn Connection.open(path: str) -> Result<Connection, str> needs { Sqlite } {
             fail_message: "",
             last_insert_id: 0,
             history_dropped: 0,
+            savepoints: Vec.new<str>(),
+            sp_counter: 0,
         }),
     }
 }
 
-// Close the database handle. Safe to call twice; a closed sqlite
-// connection refuses further queries with an error. The recording
-// driver has nothing to close.
-pub fn Connection.close(mut c: Connection) needs { Sqlite } {
+// Close the database handle, consuming the connection. Because
+// Connection is linear this is the only close there can ever be:
+// no copy exists that could close or use the handle afterwards.
+// An open transaction is rolled back first, explicitly, rather
+// than left to sqlite3_close. The recording driver has nothing to
+// close. Every connection must be closed (or moved) exactly once;
+// the compiler enforces it.
+pub fn Connection.close(move c: Connection) needs { Sqlite } {
     if c.driver == "sqlite" && c.db != 0 {
+        if c.depth > 0 || sqlite_in_transaction(c.db) {
+            let _ = sqlite_run(c.db, plain_query("ROLLBACK"), false)
+            c.depth = 0
+            c.savepoints = Vec.new<str>()
+        }
         sqlite_close(c.db)
         c.db = 0
     }
+    let Connection { .. } = move c
 }
 
 pub fn Connection.is_open(c: Connection) -> bool {
@@ -145,7 +178,15 @@ pub fn Connection.history_page(c: Connection, offset: u64, limit: u64) -> Result
     .Ok(out)
 }
 
+// History keeps the SQL text and the parameter count, never the
+// parameter values: bound values are replaced with NULL before the
+// query is retained, so a long-lived connection does not retain
+// secrets/PII it once bound. last_query()/history() therefore
+// return redacted queries by construction.
 priv fn Connection.record(mut c: Connection, q: Query) {
+    let redacted_params = Vec.new<Value>()
+    for _v in q.params { redacted_params.push(.Null) }
+    let q = query_make(q.sql.clone(), redacted_params)
     if c.history.len() >= max_history() {
         let i: u64 = 0
         loop {
@@ -159,21 +200,31 @@ priv fn Connection.record(mut c: Connection, q: Query) {
     c.history.push(q.clone())
 }
 
-// Test/example scripting: the next execute()/query() returns this.
-pub fn Connection.queue_result(mut c: Connection, rows_affected: u64, last_insert_id: i64) {
-    if c.queued_results.len() - c.result_pos >= 1000 { return }
+// Test/example scripting for the recording driver only: the next
+// execute()/query() returns this. On a real sqlite connection these
+// hooks refuse (return false, change nothing) — a test hook must
+// never sabotage or fake a production connection.
+pub fn Connection.queue_result(mut c: Connection, rows_affected: u64, last_insert_id: i64) -> bool {
+    if c.driver != "recording" { return false }
+    if c.queued_results.len() - c.result_pos >= 1000 { return false }
     c.queued_results.push(ExecResult.new(rows_affected, last_insert_id))
+    true
 }
 
-pub fn Connection.queue_rows(mut c: Connection, rows: Vec<Row>) {
-    if c.queued_rows.len() - c.rows_pos >= 1000 { return }
+pub fn Connection.queue_rows(mut c: Connection, rows: Vec<Row>) -> bool {
+    if c.driver != "recording" { return false }
+    if c.queued_rows.len() - c.rows_pos >= 1000 { return false }
     c.queued_rows.push(rows.clone())
+    true
 }
 
 // The next execute()/query() fails with this message (once).
-pub fn Connection.fail_next(mut c: Connection, message: str) {
-    if message.len() > 4096 || !valid_text(message) { return }
+// Recording driver only, like the queue hooks above.
+pub fn Connection.fail_next(mut c: Connection, message: str) -> bool {
+    if c.driver != "recording" { return false }
+    if message.len() > 4096 || !valid_text(message) { return false }
     c.fail_message = message.clone()
+    true
 }
 
 priv fn Connection.check(mut c: Connection, q: Query) -> Result<Query, str> {
@@ -188,16 +239,64 @@ priv fn Connection.check(mut c: Connection, q: Query) -> Result<Query, str> {
     .Ok(q.clone())
 }
 
+// Transaction-state sync around every statement, not only around
+// begin/commit/rollback. SQLite can roll the whole transaction
+// back on its own mid-flight (ON CONFLICT ROLLBACK in a table
+// definition this package did not create, RAISE(ROLLBACK) in a
+// trigger, I/O error). Without a check here, the next statement
+// would run in autocommit and be durable while the caller still
+// believes it is inside the transaction (depth/savepoints stale),
+// and a later rollback would only report the desync after the
+// data already committed. Before: refuse to run a statement whose
+// transactional context is not the tracked one. After: if the
+// statement itself ended the transaction, reset depth at once and
+// surface the desync with the statement's own result.
+priv fn Connection.sync_before_statement(mut c: Connection) -> Result<bool, str> needs { Sqlite } {
+    if c.driver != "sqlite" || c.db == 0 { return .Ok(true) }
+    let in_tx = sqlite_in_transaction(c.db)
+    if c.depth == 0 && in_tx {
+        return .Err("transaction state desync: SQLite is in a transaction this connection did not begin; refusing to run inside it, call rollback() to adopt and roll it back")
+    }
+    if c.depth > 0 && !in_tx {
+        c.depth = 0
+        c.savepoints = Vec.new<str>()
+        return .Err("transaction state desync: SQLite rolled back outside this connection; depth reset to 0, statement not run")
+    }
+    .Ok(true)
+}
+
+// "" when the tracked state still matches SQLite after q ran.
+priv fn Connection.sync_after_statement(mut c: Connection, q: Query) -> str needs { Sqlite } {
+    if c.driver != "sqlite" || c.db == 0 { return "" }
+    if c.depth == 0 { return "" }
+    if q.sql == "COMMIT" || q.sql == "ROLLBACK" { return "" }
+    if sqlite_in_transaction(c.db) { return "" }
+    c.depth = 0
+    c.savepoints = Vec.new<str>()
+    "transaction state desync: the statement rolled the whole transaction back in SQLite; depth reset to 0"
+}
+
 pub fn Connection.execute(mut c: Connection, q: Query) -> Result<ExecResult, str> needs { Sqlite } {
+    let synced = c.sync_before_statement()
+    if synced is .Err(m) { return .Err(m.clone()) }
     let checked = c.check(q)
     if checked is .Err(m) { return .Err(m) }
     if c.driver == "sqlite" {
-        let ran = sqlite_run(c.db, q, false)
+        let ran = sqlite_run(c.db, q.clone(), false)
+        let desync = c.sync_after_statement(q)
+        if !desync.is_empty() {
+            match ran {
+                .Err(m) => return .Err("${m}; ${desync}"),
+                .Ok(_) => return .Err(desync),
+            }
+        }
         match ran {
             .Err(m) => return .Err(m),
             .Ok(outcome) => {
-                c.last_insert_id = outcome.last_insert_id
-                return .Ok(ExecResult.new(outcome.rows_affected, outcome.last_insert_id))
+                if outcome.insert_id_valid {
+                    c.last_insert_id = outcome.last_insert_id
+                }
+                return .Ok(ExecResult.new(outcome.rows_affected, c.last_insert_id))
             },
         }
     }
@@ -211,14 +310,25 @@ pub fn Connection.execute(mut c: Connection, q: Query) -> Result<ExecResult, str
 }
 
 pub fn Connection.query(mut c: Connection, q: Query) -> Result<Vec<Row>, str> needs { Sqlite } {
+    let synced = c.sync_before_statement()
+    if synced is .Err(m) { return .Err(m.clone()) }
     let checked = c.check(q)
     if checked is .Err(m) { return .Err(m) }
     if c.driver == "sqlite" {
-        let ran = sqlite_run(c.db, q, true)
+        let ran = sqlite_run(c.db, q.clone(), true)
+        let desync = c.sync_after_statement(q)
+        if !desync.is_empty() {
+            match ran {
+                .Err(m) => return .Err("${m}; ${desync}"),
+                .Ok(_) => return .Err(desync),
+            }
+        }
         match ran {
             .Err(m) => return .Err(m),
             .Ok(outcome) => {
-                c.last_insert_id = outcome.last_insert_id
+                if outcome.insert_id_valid {
+                    c.last_insert_id = outcome.last_insert_id
+                }
                 return .Ok(outcome.rows)
             },
         }
@@ -259,18 +369,207 @@ pub fn Connection.query_int(mut c: Connection, q: Query) -> Result<Option<i64>, 
     }
 }
 
+// ---------- typed pragmas ----------
+//
+// Allow-list only: no pragma(name, value) string API. Reads return
+// the actual value; set_foreign_keys refuses inside a transaction,
+// where the pragma is a silent no-op in SQLite.
+
+priv fn Connection.pragma_int(mut c: Connection, sql: str) -> Result<i64, str> needs { Sqlite } {
+    let rows = c.query(plain_query(sql))
+    match rows {
+        .Err(m) => .Err(m),
+        .Ok(xs) => {
+            if xs.is_empty() || xs[0].values.is_empty() {
+                return .Err("pragma returned no value: ${sql}")
+            }
+            match xs[0].values[0].as_int() {
+                .Some(v) => .Ok(v),
+                .None => .Err("pragma returned a non-integer: ${sql}"),
+            }
+        },
+    }
+}
+
+pub fn Connection.foreign_keys(mut c: Connection) -> Result<bool, str> needs { Sqlite } {
+    match c.pragma_int("PRAGMA foreign_keys") {
+        .Ok(v) => .Ok(v != 0),
+        .Err(m) => .Err(m),
+    }
+}
+
+pub fn Connection.set_foreign_keys(mut c: Connection, on: bool) -> Result<bool, str> needs { Sqlite } {
+    if c.depth != 0 {
+        return .Err("set_foreign_keys inside a transaction is a no-op in SQLite; refusing")
+    }
+    let sql = if on { "PRAGMA foreign_keys = ON" } else { "PRAGMA foreign_keys = OFF" }
+    let r = c.execute(plain_query(sql))
+    if r is .Err(m) { return .Err(m.clone()) }
+    let actual = c.foreign_keys()
+    match actual {
+        .Ok(v) => {
+            if v != on { return .Err("foreign_keys did not take effect") }
+            if on {
+                // Closing the FK-off window must not silently seal
+                // in orphans written while it was open: turning
+                // enforcement back on does not retro-check existing
+                // rows in SQLite. Enforcement stays ON either way;
+                // the error names the first violation so the caller
+                // can fix/delete the orphans (or explicitly reopen
+                // the window) instead of believing the database is
+                // clean. Pre-existing violations from another
+                // connection surface here too.
+                let violations = c.foreign_key_check()
+                match violations {
+                    .Err(m) => return .Err("foreign_keys=ON but foreign_key_check failed: ${m}"),
+                    .Ok(bad) => {
+                        if !bad.is_empty() {
+                            return .Err("foreign_keys=ON but ${bad.len()} foreign key violation(s) exist (first ${bad[0]}); fix or delete the orphan rows")
+                        }
+                    },
+                }
+            }
+            .Ok(v)
+        },
+        .Err(m) => .Err(m),
+    }
+}
+
+pub fn Connection.journal_mode(mut c: Connection) -> Result<str, str> needs { Sqlite } {
+    let rows = c.query(plain_query("PRAGMA journal_mode"))
+    match rows {
+        .Err(m) => .Err(m),
+        .Ok(xs) => {
+            if xs.is_empty() || xs[0].values.is_empty() {
+                return .Err("journal_mode returned no value")
+            }
+            match xs[0].values[0] {
+                .Text(v) => .Ok(v.clone()),
+                _ => .Err("journal_mode returned a non-text value"),
+            }
+        },
+    }
+}
+
+pub fn Connection.busy_timeout(mut c: Connection) -> Result<i64, str> needs { Sqlite } {
+    c.pragma_int("PRAGMA busy_timeout")
+}
+
+pub fn Connection.user_version(mut c: Connection) -> Result<i64, str> needs { Sqlite } {
+    c.pragma_int("PRAGMA user_version")
+}
+
+pub fn Connection.set_user_version(mut c: Connection, version: i64) -> Result<i64, str> needs { Sqlite } {
+    if version < 0 || version > 2147483647 {
+        return .Err("user_version must fit a non-negative i32")
+    }
+    let r = c.execute(plain_query("PRAGMA user_version = ${version}"))
+    if r is .Err(m) { return .Err(m.clone()) }
+    c.user_version()
+}
+
+// Rows of PRAGMA integrity_check: ["ok"] when healthy.
+pub fn Connection.integrity_check(mut c: Connection) -> Result<Vec<str>, str> needs { Sqlite } {
+    let rows = c.query(plain_query("PRAGMA integrity_check"))
+    match rows {
+        .Err(m) => .Err(m),
+        .Ok(xs) => {
+            let out = Vec.new<str>()
+            for row in xs {
+                if !row.values.is_empty() {
+                    match row.values[0] {
+                        .Text(v) => out.push(v.clone()),
+                        _ => out.push("non-text integrity row"),
+                    }
+                }
+            }
+            .Ok(out)
+        },
+    }
+}
+
+// Violating rows of PRAGMA foreign_key_check as "table:rowid"
+// (no column values). Empty means clean.
+pub fn Connection.foreign_key_check(mut c: Connection) -> Result<Vec<str>, str> needs { Sqlite } {
+    let rows = c.query(plain_query("PRAGMA foreign_key_check"))
+    match rows {
+        .Err(m) => .Err(m),
+        .Ok(xs) => {
+            let out = Vec.new<str>()
+            for row in xs {
+                let table = match row.values[0] { .Text(v) => v.clone(), _ => "?" }
+                let rowid = match row.values[1].as_int() { .Some(v) => v, .None => -1 }
+                out.push("${table}:${rowid}")
+            }
+            .Ok(out)
+        },
+    }
+}
+
 // ---------- transactions ----------
 //
-// Depth 1 is a real BEGIN/COMMIT/ROLLBACK. Deeper levels use savepoints
-// named sp_<depth> (generated from the depth counter, never caller text),
-// so nested units of work can roll back without aborting the outer one.
+// Depth 1 is a real BEGIN/COMMIT/ROLLBACK. Deeper levels use
+// savepoints with per-connection monotonic names (sp_<counter>,
+// never reused, never caller text) kept on an explicit stack, so a
+// name can never collide with an earlier level or be released by
+// accident.
 
 priv fn plain_query(sql: str) -> Query { query_make(sql, Vec.new<Value>()) }
 
+pub fn max_transaction_depth() -> u64 { 64 }
+
+// The depth counter is checked against SQLite's own autocommit
+// state before every transaction operation: if SQLite rolled back
+// on its own (I/O error, ON CONFLICT ROLLBACK, failed commit), the
+// desync is an explicit error and depth is resynchronized, never
+// silently believed.
+priv fn Connection.check_transaction_state(mut c: Connection) -> Result<bool, str> needs { Sqlite } {
+    if c.driver != "sqlite" || c.db == 0 { return .Ok(true) }
+    let in_tx = sqlite_in_transaction(c.db)
+    if c.depth == 0 && in_tx {
+        return .Err("transaction state desync: SQLite is in a transaction this connection did not begin")
+    }
+    if c.depth > 0 && !in_tx {
+        c.depth = 0
+        c.savepoints = Vec.new<str>()
+        return .Err("transaction state desync: SQLite rolled back outside this connection; depth reset to 0")
+    }
+    .Ok(true)
+}
+
 pub fn Connection.begin(mut c: Connection) -> Result<ExecResult, str> needs { Sqlite } {
-    let sql = if c.depth == 0 { "BEGIN" } else { "SAVEPOINT \"sp_${c.depth}\"" }
-    let r = c.execute(plain_query(sql))
-    if r is .Ok(_) { c.depth = c.depth + 1 }
+    let synced = c.check_transaction_state()
+    if synced is .Err(m) { return .Err(m.clone()) }
+    if c.depth >= max_transaction_depth() {
+        return .Err("transaction nesting exceeds ${max_transaction_depth()}")
+    }
+    if c.depth == 0 {
+        let r = c.execute(plain_query("BEGIN"))
+        if r is .Ok(_) { c.depth = 1 }
+        return r
+    }
+    c.sp_counter = c.sp_counter + 1
+    let name = "sp_${c.sp_counter}"
+    let r = c.execute(plain_query("SAVEPOINT \"${name}\""))
+    if r is .Ok(_) {
+        c.savepoints.push(name.clone())
+        c.depth = c.depth + 1
+    }
+    r
+}
+
+// BEGIN IMMEDIATE as a first-class operation: take the write lock
+// up front instead of discovering SQLITE_BUSY_SNAPSHOT mid-way
+// through a read-then-write deferred transaction. Only valid at
+// depth 0; nested levels are savepoints via begin().
+pub fn Connection.begin_immediate(mut c: Connection) -> Result<ExecResult, str> needs { Sqlite } {
+    let synced = c.check_transaction_state()
+    if synced is .Err(m) { return .Err(m.clone()) }
+    if c.depth != 0 {
+        return .Err("begin_immediate is only valid outside a transaction")
+    }
+    let r = c.execute(plain_query("BEGIN IMMEDIATE"))
+    if r is .Ok(_) { c.depth = 1 }
     r
 }
 
@@ -285,38 +584,72 @@ priv fn connection_begin_immediate(mut c: Connection) -> Result<ExecResult, str>
     let zeroed = c.execute(plain_query("PRAGMA busy_timeout = 0"))
     if zeroed is .Err(m) { return .Err(m.clone()) }
     let begun = c.execute(plain_query("BEGIN IMMEDIATE"))
-    let restored = c.execute(plain_query("PRAGMA busy_timeout = 5000"))
     if begun is .Err(m) {
+        let restored = c.execute(plain_query("PRAGMA busy_timeout = 5000"))
+        if restored is .Err(r) {
+            return .Err("migration lock held by another connection: ${m}; also failed to restore busy_timeout: ${r}")
+        }
         return .Err("migration lock held by another connection: ${m}")
     }
+    // Depth first: the restore statement below runs inside the
+    // transaction, and the sync guard must see it tracked.
+    c.depth = 1
+    let restored = c.execute(plain_query("PRAGMA busy_timeout = 5000"))
     if restored is .Err(m) {
-        let _ = c.execute(plain_query("ROLLBACK"))
+        let _ = c.rollback()
         return .Err(m.clone())
     }
-    c.depth = 1
     begun
 }
 
 pub fn Connection.commit(mut c: Connection) -> Result<ExecResult, str> needs { Sqlite } {
+    let synced = c.check_transaction_state()
+    if synced is .Err(m) { return .Err(m.clone()) }
     if c.depth == 0 { return .Err("commit with no open transaction") }
-    let sql = if c.depth == 1 { "COMMIT" } else { "RELEASE SAVEPOINT \"sp_${c.depth - 1}\"" }
-    let r = c.execute(plain_query(sql))
-    if r is .Ok(_) { c.depth = c.depth - 1 }
+    if c.depth == 1 {
+        let r = c.execute(plain_query("COMMIT"))
+        if r is .Ok(_) {
+            c.depth = 0
+            c.savepoints = Vec.new<str>()
+        }
+        return r
+    }
+    let name = c.savepoints[c.savepoints.len() - 1].clone()
+    let r = c.execute(plain_query("RELEASE SAVEPOINT \"${name}\""))
+    if r is .Ok(_) {
+        let _ = c.savepoints.pop() ?? ""
+        c.depth = c.depth - 1
+    }
     r
 }
 
 pub fn Connection.rollback(mut c: Connection) -> Result<ExecResult, str> needs { Sqlite } {
+    // Rollback is also the recovery path for a desync where SQLite
+    // is in a transaction this connection did not begin: adopt it
+    // as depth 1 and roll it back for real.
+    if c.depth == 0 && c.driver == "sqlite" && c.db != 0
+        && sqlite_in_transaction(c.db) {
+        c.depth = 1
+    }
+    let synced = c.check_transaction_state()
+    if synced is .Err(m) { return .Err(m.clone()) }
     if c.depth == 0 { return .Err("rollback with no open transaction") }
     if c.depth == 1 {
         let r = c.execute(plain_query("ROLLBACK"))
-        if r is .Ok(_) { c.depth = 0 }
+        if r is .Ok(_) {
+            c.depth = 0
+            c.savepoints = Vec.new<str>()
+        }
         return r
     }
-    let name = "sp_${c.depth - 1}"
+    let name = c.savepoints[c.savepoints.len() - 1].clone()
     let r = c.execute(plain_query("ROLLBACK TO SAVEPOINT \"${name}\""))
     if r is .Err(m) { return .Err(m) }
     let released = c.execute(plain_query("RELEASE SAVEPOINT \"${name}\""))
-    if released is .Ok(_) { c.depth = c.depth - 1 }
+    if released is .Ok(_) {
+        let _ = c.savepoints.pop() ?? ""
+        c.depth = c.depth - 1
+    }
     released
 }
 
@@ -337,13 +670,27 @@ pub fn Connection.run_in_transaction(mut c: Connection, queries: Vec<Query>) -> 
         let r = c.execute(q.clone())
         match r {
             .Err(m) => {
-                let _ = c.rollback()
+                let rolled = c.rollback()
+                if rolled is .Err(r) {
+                    return .Err("${m}; rollback also failed: ${r}")
+                }
                 return .Err(m.clone())
             },
             .Ok(res) => { total = total + res.rows_affected },
         }
     }
     let done = c.commit()
-    if done is .Err(m) { return .Err(m) }
+    if done is .Err(m) {
+        // A failed COMMIT can leave the transaction open; try to
+        // roll back so the connection is not left holding it, and
+        // report both failures when the rollback also fails.
+        if c.depth > 0 {
+            let rolled = c.rollback()
+            if rolled is .Err(r) {
+                return .Err("${m}; rollback after failed commit also failed: ${r}")
+            }
+        }
+        return .Err(m.clone())
+    }
     .Ok(total)
 }

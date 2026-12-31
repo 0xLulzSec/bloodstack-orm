@@ -7,7 +7,7 @@ prints the row count:
 
 ```bash
 cd examples && blood run
-# sqlite 3.50.4
+# sqlite 3.55.0
 # inserted user id=1
 # found Ana <ana@example.com> age 31
 # users in database: 1

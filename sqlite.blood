@@ -4,27 +4,37 @@ namespace bloodstack_orm
 //
 // Blood's standard library ships no SQLite driver, so this package
 // binds the SQLite C API directly through FFI. The library itself is
-// the official amalgamation pinned at 3.50.4 in vendor/ (public
+// the official amalgamation pinned at 3.55.0 in vendor/ (public
 // domain, SHA-256 recorded in vendor/README.md) and compiled into the
 // program by the package manifest — no system libsqlite3 is linked,
 // so the version is the same on every machine.
 //
-// Execution functions carry `needs { Sqlite }`: the root of the
-// program (main or a test) provides the service once:
+// Execution functions carry `needs { Sqlite }`, but the service
+// itself is private to this package: its operations include raw
+// memory primitives (memcpy/strlen) and raw sqlite3 handles, so no
+// consumer may name it, provide it, or call it. Consumers wire the
+// public layer instead — the root of the program (main or a test)
+// provides it once, and helper functions name it in `needs`:
 //
-//     provide { Sqlite } { ... }
+//     provide { bloodstack_orm.SqliteLive } { ... }
+//     fn helper() needs { bloodstack_orm.SqliteLive } { ... }
 //
 // and a consumer package must grant FFI access to this package
 // (`allow_ffi: true` on the dependency). Query building, schema
 // building and record handling stay effect-free; only running SQL
-// needs the service.
+// needs the service. The compile-fail fixture under
+// fixtures/compile-fail/ proves the private service and its
+// operations are unreachable from a consumer package.
 //
 // Every value is bound with sqlite3_bind_* to a "?" placeholder.
 // Nothing is ever formatted into SQL text.
 
-pub shareable extern service Sqlite {
-    priv fn open(@ptr path: [u8], mut db: u64) -> i32 = "sqlite3_open"
-    priv fn close(db: u64) -> i32 = "sqlite3_close"
+// The public wiring token for the private FFI service below.
+pub layer SqliteLive = { Sqlite }
+
+priv shareable extern service Sqlite {
+    priv fn open_v2(@ptr path: [u8], mut db: u64, flags: i32, vfs: u64) -> i32 = "sqlite3_open_v2"
+    priv fn close_v2(db: u64) -> i32 = "sqlite3_close_v2"
     priv fn prepare(db: u64, @ptr sql: [u8], nbyte: i32, mut stmt: u64, mut tail: u64) -> i32 = "sqlite3_prepare_v2"
     priv fn bind_text(stmt: u64, idx: i32, @ptr text: [u8], n: i32, destructor: u64) -> i32 = "sqlite3_bind_text"
     priv fn bind_blob(stmt: u64, idx: i32, @ptr data: [u8], n: i32, destructor: u64) -> i32 = "sqlite3_bind_blob"
@@ -32,6 +42,8 @@ pub shareable extern service Sqlite {
     priv fn bind_double(stmt: u64, idx: i32, value: f64) -> i32 = "sqlite3_bind_double"
     priv fn bind_null(stmt: u64, idx: i32) -> i32 = "sqlite3_bind_null"
     priv fn bind_parameter_count(stmt: u64) -> i32 = "sqlite3_bind_parameter_count"
+    priv fn bind_parameter_name(stmt: u64, idx: i32) -> u64 = "sqlite3_bind_parameter_name"
+    priv fn error_offset(db: u64) -> i32 = "sqlite3_error_offset"
     priv fn step(stmt: u64) -> i32 = "sqlite3_step"
     priv fn finalize(stmt: u64) -> i32 = "sqlite3_finalize"
     priv fn column_count(stmt: u64) -> i32 = "sqlite3_column_count"
@@ -42,10 +54,13 @@ pub shareable extern service Sqlite {
     priv fn column_text(stmt: u64, idx: i32) -> u64 = "sqlite3_column_text"
     priv fn column_blob(stmt: u64, idx: i32) -> u64 = "sqlite3_column_blob"
     priv fn column_bytes(stmt: u64, idx: i32) -> i32 = "sqlite3_column_bytes"
-    priv fn changes(db: u64) -> i32 = "sqlite3_changes"
+    priv fn changes64(db: u64) -> i64 = "sqlite3_changes64"
     priv fn last_rowid(db: u64) -> i64 = "sqlite3_last_insert_rowid"
     priv fn errmsg(db: u64) -> u64 = "sqlite3_errmsg"
+    priv fn extended_errcode(db: u64) -> i32 = "sqlite3_extended_errcode"
+    priv fn get_autocommit(db: u64) -> i32 = "sqlite3_get_autocommit"
     priv fn libversion() -> u64 = "sqlite3_libversion"
+    priv fn sourceid() -> u64 = "sqlite3_sourceid"
     priv fn memcpy(@ptr mut dst: [u8], src: u64, n: u64) -> u64 = "memcpy"
     priv fn strlen(ptr: u64) -> u64 = "strlen"
 }
@@ -66,9 +81,13 @@ priv fn cbytes(s: str) -> Vec<u8> {
     out
 }
 
-priv fn read_bytes(ptr: u64, len: u64) -> Vec<u8> needs { Sqlite } {
+// None when SQLite reports bytes it cannot point at (NULL pointer
+// with a nonzero length, e.g. after an allocation failure): that is
+// an error, never empty or zero-filled data.
+priv fn read_bytes(ptr: u64, len: u64) -> Option<Vec<u8>> needs { Sqlite } {
     let out = Vec.new<u8>()
-    if ptr == 0 || len == 0 { return out }
+    if len == 0 { return .Some(out) }
+    if ptr == 0 { return .None }
     let buf = std.bytes.Bytes.with_capacity(len)
     buf.resize(len, 0)
     let _ = Sqlite.memcpy(mut buf.slice_mut(0, len), ptr, len)
@@ -78,14 +97,14 @@ priv fn read_bytes(ptr: u64, len: u64) -> Vec<u8> needs { Sqlite } {
         out.push(buf.view_of()[i])
         i = i + 1
     }
-    out
+    .Some(out)
 }
 
 // None when the bytes are not valid UTF-8 (or contain a NUL): text
 // coming back from a database file is checked, never lossy-decoded
 // or silently emptied.
 priv fn read_cstr(ptr: u64) -> Option<str> needs { Sqlite } {
-    if ptr == 0 { return .Some("") }
+    if ptr == 0 { return .None }
     let len = Sqlite.strlen(ptr)
     let buf = std.bytes.Bytes.with_capacity(len)
     buf.resize(len, 0)
@@ -101,6 +120,7 @@ priv fn read_cstr(ptr: u64) -> Option<str> needs { Sqlite } {
 
 priv fn read_text(ptr: u64, len: u64) -> Option<str> needs { Sqlite } {
     if len > max_text_bytes() { return .None }
+    if ptr == 0 && len > 0 { return .None }
     let buf = std.bytes.Bytes.with_capacity(len)
     buf.resize(len, 0)
     if ptr != 0 && len > 0 {
@@ -118,6 +138,12 @@ pub fn sqlite_version() -> str needs { Sqlite } {
     read_cstr(Sqlite.libversion()) ?? ""
 }
 
+// Source id of the linked (vendored, pinned) SQLite library, e.g.
+// "2026-12-07 14:18:39 c63252be...". Pinned in vendor/README.md.
+pub fn sqlite_source_id() -> str needs { Sqlite } {
+    read_cstr(Sqlite.sourceid()) ?? ""
+}
+
 priv fn only_space_or_semicolon(s: str) -> bool {
     let i: u64 = 0
     loop {
@@ -130,50 +156,126 @@ priv fn only_space_or_semicolon(s: str) -> bool {
 }
 
 priv fn db_error(db: u64, context: str) -> str needs { Sqlite } {
-    let msg = read_cstr(Sqlite.errmsg(db)) ?? "" 
-    if msg.is_empty() { context.clone() } else { "${context}: ${msg}" }
+    let msg = read_cstr(Sqlite.errmsg(db)) ?? ""
+    let code = Sqlite.extended_errcode(db)
+    if msg.is_empty() {
+        "${context} (sqlite extended rc=${code})"
+    } else {
+        "${context}: ${msg} (sqlite extended rc=${code})"
+    }
 }
 
-// Open a database file (created when absent) or ":memory:".
-// Returns the raw handle, or an error message. Pragmas applied on
-// every open: foreign keys enforced, 5s busy timeout, WAL journal
-// (a no-op for :memory:), synchronous NORMAL.
-priv fn sqlite_open(path: str) -> Result<u64, str> needs { Sqlite } {
+// Open a database file (created when absent unless readonly) or
+// ":memory:". Returns the raw handle, or an error message. The path
+// is a plain filename, never a URI: sqlite3_open_v2 is called
+// without SQLITE_OPEN_URI, so "file:x?mode=ro" names a literal file.
+//
+// Configuration is applied and then read back and verified — a
+// pragma that silently did not take (WAL on a filesystem that
+// cannot do it, foreign keys off) is an open error, not a surprise
+// later. Read-write opens get: foreign keys enforced, 5s busy
+// timeout, WAL journal (":memory:" stays in memory), synchronous
+// NORMAL, trusted_schema OFF. Read-only opens never write: no WAL
+// switch, no synchronous change; foreign keys and busy timeout are
+// per-connection settings and are still applied and verified.
+priv fn sqlite_open(path: str, readonly: bool) -> Result<u64, str> needs { Sqlite } {
     if path.is_empty() { return .Err("database path is empty") }
     if path.len() > 4096 { return .Err("database path exceeds 4096 bytes") }
     if !valid_text(path) {
         return .Err("database path contains a NUL byte or invalid UTF-8")
     }
+    if readonly && path == ":memory:" {
+        return .Err("a read-only :memory: database cannot exist")
+    }
+    // SQLITE_OPEN_READONLY=1, READWRITE=2, CREATE=4, FULLMUTEX=0x10000.
+    let flags: i32 = if readonly { 65537 } else { 65542 }
     let raw: u64 = 0
     let path_bytes = cbytes(path)
-    let rc = Sqlite.open(path_bytes, mut raw)
+    let rc = Sqlite.open_v2(path_bytes, mut raw, flags, 0)
     if rc != rc_ok() || raw == 0 {
         let msg = if raw != 0 {
-            db_error(raw, "cannot open database ${path}")
+            db_error(raw, "cannot open database")
         } else {
-            "cannot open database ${path} (sqlite rc=${rc})"
+            "cannot open database (sqlite rc=${rc})"
         }
-        if raw != 0 { let _ = Sqlite.close(raw) }
+        if raw != 0 { let _ = Sqlite.close_v2(raw) }
         return .Err(msg)
     }
-    let pragmas = [
-        "PRAGMA foreign_keys = ON",
-        "PRAGMA busy_timeout = 5000",
-        "PRAGMA journal_mode = WAL",
-        "PRAGMA synchronous = NORMAL",
-    ]
-    for pragma in pragmas {
-        let ran = sqlite_run(raw, query_make(pragma, Vec.new<Value>()), false)
-        if ran is .Err(m) {
-            let _ = Sqlite.close(raw)
-            return .Err(m.clone())
-        }
+    let configured = sqlite_configure(raw, path, readonly)
+    if configured is .Err(m) {
+        let _ = Sqlite.close_v2(raw)
+        return .Err(m.clone())
     }
     .Ok(raw)
 }
 
+priv fn pragma_int(db: u64, sql: str) -> Result<i64, str> needs { Sqlite } {
+    let ran = sqlite_run(db, query_make(sql, Vec.new<Value>()), true)
+    match ran {
+        .Err(m) => .Err(m.clone()),
+        .Ok(outcome) => {
+            if outcome.rows.is_empty() || outcome.rows[0].values.is_empty() {
+                return .Err("${sql} returned no value")
+            }
+            match outcome.rows[0].values[0].as_int() {
+                .Some(n) => .Ok(n),
+                .None => .Err("${sql} returned a non-integer value"),
+            }
+        },
+    }
+}
+
+priv fn sqlite_configure(db: u64, path: str, readonly: bool) -> Result<bool, str> needs { Sqlite } {
+    let sets = Vec.new<str>()
+    sets.push("PRAGMA foreign_keys = ON")
+    sets.push("PRAGMA busy_timeout = 5000")
+    sets.push("PRAGMA trusted_schema = OFF")
+    if !readonly {
+        sets.push("PRAGMA synchronous = NORMAL")
+    }
+    for pragma in sets {
+        let ran = sqlite_run(db, query_make(pragma, Vec.new<Value>()), false)
+        if ran is .Err(m) { return .Err(m.clone()) }
+    }
+    if !readonly {
+        // journal_mode returns the mode actually in effect.
+        let ran = sqlite_run(db, query_make(
+            "PRAGMA journal_mode = WAL", Vec.new<Value>()), true)
+        if ran is .Err(m) { return .Err(m.clone()) }
+        let outcome = match ran { .Ok(o) => o, .Err(_) => return .Err("journal_mode failed") }
+        let mode = if outcome.rows.is_empty() {
+            ""
+        } else {
+            outcome.rows[0].text("journal_mode") ?? ""
+        }
+        let expected = if path == ":memory:" { "memory" } else { "wal" }
+        if mode != expected {
+            return .Err("journal_mode is '${mode}', expected '${expected}'; refusing to open without WAL")
+        }
+    }
+    let fk = pragma_int(db, "PRAGMA foreign_keys")
+    if fk is .Err(m) { return .Err(m.clone()) }
+    if (match fk { .Ok(n) => n, .Err(_) => -1 }) != 1 {
+        return .Err("foreign_keys did not turn on; refusing to open")
+    }
+    let busy = pragma_int(db, "PRAGMA busy_timeout")
+    if busy is .Err(m) { return .Err(m.clone()) }
+    if (match busy { .Ok(n) => n, .Err(_) => -1 }) != 5000 {
+        return .Err("busy_timeout did not take; refusing to open")
+    }
+    .Ok(true)
+}
+
+// sqlite3_close_v2: if a statement were somehow still unfinalized,
+// the handle becomes a zombie freed when the last statement
+// finalizes, instead of leaking with SQLITE_BUSY. Callers own the
+// handle exactly once (Connection is linear), so this runs once.
 priv fn sqlite_close(db: u64) needs { Sqlite } {
-    if db != 0 { let _ = Sqlite.close(db) }
+    if db != 0 { let _ = Sqlite.close_v2(db) }
+}
+
+priv fn sqlite_in_transaction(db: u64) -> bool needs { Sqlite } {
+    db != 0 && Sqlite.get_autocommit(db) == 0
 }
 
 priv fn bind_params(stmt: u64, params: Vec<Value>) -> Result<bool, str> needs { Sqlite } {
@@ -218,7 +320,11 @@ priv fn column_value(stmt: u64, idx: i32) -> Result<Value, str> needs { Sqlite }
         if len > max_blob_bytes() {
             return .Err("blob column exceeds ${max_blob_bytes()} bytes")
         }
-        return .Ok(.Blob(read_bytes(Sqlite.column_blob(stmt, idx), len)))
+        let bytes = read_bytes(Sqlite.column_blob(stmt, idx), len)
+        if bytes is .None {
+            return .Err("blob column has a NULL pointer with nonzero length")
+        }
+        return .Ok(.Blob(match bytes { .Some(xs) => xs.clone(), .None => Vec.new<u8>() }))
     }
     .Ok(.Null)
 }
@@ -237,8 +343,14 @@ priv fn sqlite_run(db: u64, q: Query, collect: bool) -> Result<SqliteOutcome, st
     defer keep(sql_bytes)
     let stmt: u64 = 0
     let tail: u64 = 0
-    let rc = Sqlite.prepare(db, sql_bytes, -1, mut stmt, mut tail)
+    // Explicit byte length, never -1: SQL was already validated
+    // NUL-free and within max_sql_bytes, so the length fits i32.
+    let rc = Sqlite.prepare(db, sql_bytes, q.sql.len().to_i32(), mut stmt, mut tail)
     if rc != rc_ok() {
+        let offset = Sqlite.error_offset(db)
+        if offset >= 0 {
+            return .Err(db_error(db, "prepare failed at byte ${offset}"))
+        }
         return .Err(db_error(db, "prepare failed"))
     }
     if stmt == 0 {
@@ -247,12 +359,26 @@ priv fn sqlite_run(db: u64, q: Query, collect: bool) -> Result<SqliteOutcome, st
     let rest = read_cstr(tail) ?? "?"
     if !only_space_or_semicolon(rest) {
         let _ = Sqlite.finalize(stmt)
-        return .Err("one statement per query; trailing SQL refused: ${rest}")
+        return .Err("one statement per query; ${rest.len()} bytes of trailing SQL refused")
     }
     let expected = Sqlite.bind_parameter_count(stmt)
     if expected < 0 || expected.to_u64() != q.params.len() {
         let _ = Sqlite.finalize(stmt)
         return .Err("statement expects ${expected} parameters, query carries ${q.params.len()}")
+    }
+    // Anonymous "?" placeholders only: a named parameter (:x, @x,
+    // $x, ?NNN) means the SQL did not come from the builder's one
+    // positional binding model.
+    let named_at: i32 = 0
+    let pi: i32 = 1
+    loop {
+        if pi > expected { break }
+        if Sqlite.bind_parameter_name(stmt, pi) != 0 { named_at = pi; break }
+        pi = pi + 1
+    }
+    if named_at != 0 {
+        let _ = Sqlite.finalize(stmt)
+        return .Err("named parameter at index ${named_at} refused; use anonymous ? placeholders")
     }
     let bound = bind_params(stmt, q.params)
     if bound is .Err(m) {
@@ -303,12 +429,25 @@ priv fn sqlite_run(db: u64, q: Query, collect: bool) -> Result<SqliteOutcome, st
             break
         }
     }
-    let _ = Sqlite.finalize(stmt)
+    let finalize_rc = Sqlite.finalize(stmt)
     if !failure.is_empty() { return .Err(failure.clone()) }
+    if finalize_rc != rc_ok() {
+        return .Err(db_error(db, "finalize failed"))
+    }
+    // changes64/last_rowid describe the most recent DML on this
+    // connection, so they are only reported for the statement kinds
+    // they belong to; a SELECT or DDL after an INSERT must not
+    // re-report that insert's counts as its own.
+    let verb = sql_verb(q.sql)
+    let is_dml = verb == "INSERT" || verb == "UPDATE" || verb == "DELETE"
+        || verb == "REPLACE"
+    let is_insert = verb == "INSERT" || verb == "REPLACE"
+    let changed = Sqlite.changes64(db)
     .Ok(SqliteOutcome {
         rows: rows,
-        rows_affected: Sqlite.changes(db).to_u64(),
-        last_insert_id: Sqlite.last_rowid(db),
+        rows_affected: if is_dml && changed > 0 { changed.to_u64() } else { 0 },
+        last_insert_id: if is_insert { Sqlite.last_rowid(db) } else { 0 },
+        insert_id_valid: is_insert,
     })
 }
 
@@ -316,4 +455,26 @@ priv struct SqliteOutcome {
     priv rows: Vec<Row>
     priv rows_affected: u64
     priv last_insert_id: i64
+    priv insert_id_valid: bool
+}
+
+// First keyword of a builder/internal statement, uppercased by
+// construction (builders and internal SQL are written uppercase).
+priv fn sql_verb(sql: str) -> str {
+    let i: u64 = 0
+    loop {
+        if i >= sql.len() { break }
+        let b = sql.byte(i)
+        if b != 32 && b != 9 && b != 10 && b != 13 { break }
+        i = i + 1
+    }
+    let start = i
+    loop {
+        if i >= sql.len() { break }
+        let b = sql.byte(i)
+        let letter = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+        if !letter { break }
+        i = i + 1
+    }
+    sql[start..i].clone()
 }

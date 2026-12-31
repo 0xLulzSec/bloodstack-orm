@@ -4,11 +4,45 @@ Package {
     version: "0.2.0"
     caps: []
     ffi: Ffi {
-        symbols: ["sqlite3_*", "memcpy", "strlen"]
+        // Exact symbol list, no wildcard: adding an FFI call must
+        // show up here in review. memcpy/strlen are used only by
+        // the private Sqlite service to copy C strings/bytes out.
+        symbols: [
+            "sqlite3_open_v2", "sqlite3_close_v2", "sqlite3_prepare_v2",
+            "sqlite3_bind_text", "sqlite3_bind_blob", "sqlite3_bind_int64",
+            "sqlite3_bind_double", "sqlite3_bind_null",
+            "sqlite3_bind_parameter_count",
+            "sqlite3_bind_parameter_name", "sqlite3_error_offset",
+            "sqlite3_step",
+            "sqlite3_finalize", "sqlite3_column_count",
+            "sqlite3_column_name", "sqlite3_column_type",
+            "sqlite3_column_int64", "sqlite3_column_double",
+            "sqlite3_column_text", "sqlite3_column_blob",
+            "sqlite3_column_bytes", "sqlite3_changes64",
+            "sqlite3_last_insert_rowid", "sqlite3_errmsg",
+            "sqlite3_extended_errcode", "sqlite3_get_autocommit",
+            "sqlite3_libversion", "sqlite3_sourceid",
+            "memcpy", "strlen",
+        ]
         common: Link {
             c_sources: ["vendor/sqlite3.c"]
             include_dirs: ["vendor"]
-            c_flags: ["-DSQLITE_THREADSAFE=1", "-DSQLITE_OMIT_LOAD_EXTENSION"]
+            // THREADSAFE=1: serialized mode. OMIT_LOAD_EXTENSION: no
+            // extension loading ever. DQS=0: a double-quoted typo is
+            // an error, never a string literal. TRUSTED_SCHEMA=0:
+            // functions in stored schema (views/triggers from an
+            // untrusted file) cannot run. DEFAULT_FOREIGN_KEYS=1:
+            // second layer under the open pragma. MAX_ATTACHED=0:
+            // ATTACH is impossible in this build.
+            c_flags: [
+                "-DSQLITE_THREADSAFE=1",
+                "-DSQLITE_OMIT_LOAD_EXTENSION",
+                "-DSQLITE_DQS=0",
+                "-DSQLITE_TRUSTED_SCHEMA=0",
+                "-DSQLITE_DEFAULT_FOREIGN_KEYS=1",
+                "-DSQLITE_MAX_ATTACHED=0",
+                "-DSQLITE_SECURE_DELETE=1",
+            ]
         }
         linux: Link { libs: ["pthread", "dl", "m"] }
         macos: Link { libs: ["pthread", "dl", "m"] }

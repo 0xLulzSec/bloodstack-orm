@@ -5,15 +5,17 @@ namespace bloodstack_orm
 // /tmp so the checkout stays clean; delete it to start over.
 
 pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    provide { Sqlite } {
+    provide { bloodstack_orm.SqliteLive } {
         std.sys.Stdio.write_out("sqlite ${sqlite_version()}\n")?
 
-        let opened = Connection.open("/tmp/bloodstack-orm-demo.db")
-        if opened is .Err(msg) {
-            std.sys.Stdio.write_out("open failed: ${msg}\n")?
-            return
+        let conn = match Connection.open("/tmp/bloodstack-orm-demo.db") {
+            .Ok(c) => move c,
+            .Err(msg) => {
+                std.sys.Stdio.write_out("open failed: ${msg}\n")?
+                return
+            },
         }
-        let conn = match opened { .Ok(c) => c, .Err(_) => Connection.recording() }
+        defer Connection.close(move conn)
 
         let users = Model.new("users", "id")
             .column("name", true)
@@ -31,14 +33,12 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
             .build(true)
         if create is .Err(msg) {
             std.sys.Stdio.write_out("schema failed: ${msg}\n")?
-            conn.close()
             return
         }
         let create_q = match create { .Ok(q) => q.clone(), .Err(_) => return }
         let made = conn.execute(create_q)
         if made is .Err(msg) {
             std.sys.Stdio.write_out("create failed: ${msg}\n")?
-            conn.close()
             return
         }
 
@@ -54,7 +54,6 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
         let saved = users.save_at(mut conn, mut ana, "2026-12-31T12:00:00Z")
         if saved is .Err(msg) {
             std.sys.Stdio.write_out("save failed: ${msg}\n")?
-            conn.close()
             return
         }
         std.sys.Stdio.write_out("inserted user id=${ana.int("id") ?? 0}\n")?
@@ -76,6 +75,5 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
             .Ok(.Some(n)) => std.sys.Stdio.write_out("users in database: ${n}\n")?,
             _ => std.sys.Stdio.write_out("count failed\n")?,
         }
-        conn.close()
     }
 }

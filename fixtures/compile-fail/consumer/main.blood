@@ -1,0 +1,33 @@
+namespace orm_compile_fail_consumer
+
+// This package MUST NOT COMPILE. Every definition below reaches for
+// something the ORM keeps private: the FFI service and its raw
+// memory operations, internal driver helpers, private fields, and
+// copying a linear Connection. fixtures/check.sh asserts that
+// `blood check` rejects this package; if it ever passes, the
+// package's security boundary has a hole.
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { bloodstack_orm.Sqlite } {
+        let n = bloodstack_orm.Sqlite.strlen(0)
+        std.sys.Stdio.write_out("strlen=${n}\n")?
+    }
+}
+
+fn reach_memcpy() needs { bloodstack_orm.Sqlite } {
+    let buf = Vec.new<u8>()
+    let _ = bloodstack_orm.Sqlite.memcpy(mut buf, 0, 0)
+}
+
+fn reach_internal_helper() needs { bloodstack_orm.SqliteLive } {
+    let _ = bloodstack_orm.sqlite_open(":memory:", false)
+}
+
+fn clone_connection(mut conn: bloodstack_orm.Connection) {
+    let copy = conn.clone()
+    copy.close()
+}
+
+fn write_private_field(mut conn: bloodstack_orm.Connection) {
+    conn.db = 0
+}

@@ -36,16 +36,33 @@ priv fn Model.fail(move m: Model, msg: str) -> Model {
     m
 }
 
+priv fn is_timestamp_name(name: str) -> bool {
+    ident_equal_ci(name, "created_at") || ident_equal_ci(name, "updated_at")
+}
+
 pub fn Model.column(move m: Model, name: str, fillable: bool) -> Model {
     if !valid_identifier(name) { return m.fail("invalid identifier: ${name}") }
-    if m.has_column(name) && name != m.primary_key {
+    // The primary key is implicit: declaring it is a no-op (never
+    // fillable, never duplicated in the column list), and a case
+    // variant of it is a duplicate, not a second column.
+    if ident_equal_ci(name, m.primary_key) {
+        if name != m.primary_key {
+            return m.fail("duplicate column: ${name}")
+        }
+        return m
+    }
+    if m.has_column_ci(name) {
         return m.fail("duplicate column: ${name}")
     }
     if m.columns.len() >= max_columns() {
         return m.fail("model column count exceeds ${max_columns()}")
     }
     m.columns.push(name.clone())
-    if fillable && name != m.primary_key { m.fillable.push(name.clone()) }
+    // Timestamp columns are stamped by save_at(), never mass
+    // assigned, whichever order column()/with_timestamps() ran in.
+    if fillable && !(m.timestamps && is_timestamp_name(name)) {
+        m.fillable.push(name.clone())
+    }
     m
 }
 
@@ -58,12 +75,22 @@ pub fn Model.columns(move m: Model, names: Vec<str>, fillable: bool) -> Model {
 // from a caller-supplied timestamp string (bound as a parameter).
 pub fn Model.with_timestamps(move m: Model) -> Model {
     m.timestamps = true
-    if !m.has_column("created_at") { m.columns.push("created_at") }
-    if !m.has_column("updated_at") { m.columns.push("updated_at") }
+    if !m.has_column_ci("created_at") { m.columns.push("created_at") }
+    if !m.has_column_ci("updated_at") { m.columns.push("updated_at") }
+    // A timestamp column declared fillable before this call stops
+    // being fillable now: mass assignment must not forge
+    // created_at/updated_at that save_at() then preserves.
+    let kept = Vec.new<str>()
+    for f in m.fillable {
+        if !is_timestamp_name(f) { kept.push(f.clone()) }
+    }
+    m.fillable = kept
     m
 }
 
 pub fn Model.is_fillable(m: Model, name: str) -> bool {
+    if ident_equal_ci(name, m.primary_key) { return false }
+    if m.timestamps && is_timestamp_name(name) { return false }
     for f in m.fillable { if f == name { return true } }
     false
 }
@@ -72,6 +99,21 @@ priv fn Model.has_column(m: Model, name: str) -> bool {
     if name == m.primary_key { return true }
     for c in m.columns { if c == name { return true } }
     false
+}
+
+priv fn Model.has_column_ci(m: Model, name: str) -> bool {
+    if ident_equal_ci(name, m.primary_key) { return true }
+    for c in m.columns { if ident_equal_ci(c, name) { return true } }
+    false
+}
+
+// The declared spelling of a timestamp column ("Created_At" stays
+// that column), so save_at() stamps the key insert/update reads.
+priv fn Model.timestamp_key(m: Model, canonical: str) -> str {
+    for c in m.columns {
+        if ident_equal_ci(c, canonical) { return c.clone() }
+    }
+    canonical.clone()
 }
 
 // ---------- records ----------
@@ -119,8 +161,15 @@ pub fn Model.fill(m: Model, mut r: Record, values: Map<str, Value>) -> u64 {
     let accepted: u64 = 0
     for k in values.keys_view() {
         if m.is_fillable(k) {
-            r.set(k, values.lookup(k) ?? .Null)
-            accepted = accepted + 1
+            // An invalid value (NaN, NUL text, oversized blob) is
+            // not accepted or counted; counting it would tell the
+            // caller mass assignment succeeded for a value save()
+            // can only refuse later.
+            let value = values.lookup(k) ?? .Null
+            if value.validate() is .Ok(_) {
+                r.set(k, value)
+                accepted = accepted + 1
+            }
         }
     }
     accepted
@@ -132,7 +181,16 @@ pub fn Model.hydrate(m: Model, row: Row) -> Record {
     loop {
         if i >= row.columns.len() { break }
         let value = if i < row.values.len() { row.values[i].clone() } else { Value.Null }
-        r.values.insert(row.columns[i].clone(), value)
+        // First occurrence wins (case variants included): a joined
+        // row carrying a second "id"/"ID" must not overwrite the
+        // primary key the record will update/delete by.
+        let seen = false
+        for k in r.values.keys_view() {
+            if ident_equal_ci(k, row.columns[i]) { seen = true }
+        }
+        if !seen {
+            r.values.insert(row.columns[i].clone(), value)
+        }
         i = i + 1
     }
     r.persisted = true
@@ -146,7 +204,7 @@ priv fn Model.base_select(m: Model) -> Select {
     if m.error.is_empty() { q.error = "" } else { q.error = m.error.clone() }
     q = q.column(m.primary_key)
     for c in m.columns {
-        if c != m.primary_key { q = q.column(c) }
+        if !ident_equal_ci(c, m.primary_key) { q = q.column(c) }
     }
     q
 }
@@ -163,11 +221,20 @@ pub fn Model.where_query(m: Model, column: str, value: Value) -> Select {
 }
 
 pub fn Model.count_query(m: Model) -> Result<Query, str> {
+    if !m.error.is_empty() { return .Err(m.error.clone()) }
     select(m.table).count_query()
 }
 
 pub fn Model.insert_query(m: Model, r: Record) -> Result<Query, str> {
     if !m.error.is_empty() { return .Err(m.error.clone()) }
+    // Mirror update_query: a dirty column the model does not know
+    // (typo, case variant of the pk, forged attribute) is an
+    // error, never silently dropped from the INSERT.
+    for c in r.dirty {
+        if !m.has_column(c) {
+            return .Err("record for ${m.table} has unknown column ${c}")
+        }
+    }
     let q = insert_into(m.table)
     let wrote: u64 = 0
     if r.has(m.primary_key) && !r.get(m.primary_key).is_null() {
@@ -191,6 +258,9 @@ pub fn Model.update_query(m: Model, r: Record) -> Result<Query, str> {
     if !r.persisted { return .Err("cannot update a record that was never saved") }
     if !r.has(m.primary_key) || r.get(m.primary_key).is_null() {
         return .Err("cannot update ${m.table} record without ${m.primary_key}")
+    }
+    if r.is_dirty(m.primary_key) {
+        return .Err("cannot change the primary key ${m.primary_key} of a persisted ${m.table} record")
     }
     let q = update_table(m.table)
     let wrote: u64 = 0
@@ -227,10 +297,25 @@ pub fn Model.find(m: Model, mut conn: Connection, id: Value) -> Result<Option<Re
     }
 }
 
-// Bounded: at most max_limit() records. Use all_limited() for a
-// smaller page, or all_query() with paginate() for paging.
+// Every record, up to max_limit(). More than that is an error,
+// never a silently truncated prefix: a sentinel probe one row past
+// the cap distinguishes "exactly max_limit()" from "more exist".
+// Use all_limited() for an explicit page, or all_query() with
+// paginate() for paging.
 pub fn Model.all(m: Model, mut conn: Connection) -> Result<Vec<Record>, str> needs { Sqlite } {
-    m.all_limited(mut conn, max_limit())
+    let first = m.all_query().limit(max_limit()).build()
+    if first is .Err(msg) { return .Err(msg.clone()) }
+    let probe = m.all_query().limit(1).offset(max_limit()).build()
+    if probe is .Err(msg) { return .Err(msg.clone()) }
+    let rows = load_checked(mut conn, ok_query(first), ok_query(probe), max_limit(), "model all")
+    match rows {
+        .Err(msg) => .Err(msg),
+        .Ok(xs) => {
+            let out = Vec.new<Record>()
+            for row in xs { out.push(m.hydrate(row)) }
+            .Ok(out)
+        },
+    }
 }
 
 pub fn Model.all_limited(m: Model, mut conn: Connection, limit: u64) -> Result<Vec<Record>, str> needs { Sqlite } {
@@ -254,14 +339,24 @@ pub fn Model.all_limited(m: Model, mut conn: Connection, limit: u64) -> Result<V
 // record did not already carry one).
 pub fn Model.save_at(m: Model, mut conn: Connection, mut r: Record, now: str) -> Result<ExecResult, str> needs { Sqlite } {
     if m.timestamps && !now.is_empty() {
-        if !r.persisted && !r.has("created_at") { r.set("created_at", text(now)) }
-        r.set("updated_at", text(now))
+        let created_key = m.timestamp_key("created_at")
+        if !r.persisted && !r.has(created_key) { r.set(created_key, text(now)) }
+        r.set(m.timestamp_key("updated_at"), text(now))
     }
     let q = if r.persisted { m.update_query(r) } else { m.insert_query(r) }
     if q is .Err(msg) { return .Err(msg.clone()) }
+    let was_persisted = r.persisted
     let result = conn.execute(ok_query(q))
     if result is .Ok(res) {
-        if !r.persisted && (!r.has(m.primary_key) || r.get(m.primary_key).is_null()) {
+        // Exactly one row must change. Zero means the row was
+        // deleted or changed under us (lost update); more than one
+        // means the primary key does not identify a row. Either way
+        // the record is not marked clean/persisted.
+        if res.rows_affected != 1 {
+            let verb = if was_persisted { "update" } else { "insert" }
+            return .Err("${verb} of ${m.table} record affected ${res.rows_affected} rows, expected 1; the row may have been changed or deleted concurrently")
+        }
+        if !was_persisted && (!r.has(m.primary_key) || r.get(m.primary_key).is_null()) {
             if res.last_insert_id != 0 {
                 r.values.insert(m.primary_key.clone(), .Int(res.last_insert_id))
             }
@@ -280,8 +375,75 @@ pub fn Model.destroy(m: Model, mut conn: Connection, mut r: Record) -> Result<Ex
     let q = m.delete_query(r)
     if q is .Err(msg) { return .Err(msg.clone()) }
     let result = conn.execute(ok_query(q))
-    if result is .Ok(_) { r.persisted = false }
+    if result is .Ok(res) {
+        if res.rows_affected != 1 {
+            return .Err("delete of ${m.table} record affected ${res.rows_affected} rows, expected 1; the row may already be gone")
+        }
+        r.persisted = false
+    }
     result
+}
+
+// Run a capped query plus, only when it filled the cap, a sentinel
+// probe for one row past it. Exactly cap rows is success; cap+1
+// existing is an error instead of silent truncation. When the
+// caller is not already in a transaction, both reads run inside
+// one so they see the same snapshot (a row inserted between the
+// two reads cannot fake or hide truncation); inside a caller's
+// transaction the snapshot is already shared. The probe query is
+// built by the caller with limit(1).offset(cap).
+priv fn load_checked(
+    mut conn: Connection,
+    first: Query,
+    probe: Query,
+    cap: u64,
+    what: str,
+) -> Result<Vec<Row>, str> needs { Sqlite } {
+    let own_txn = conn.transaction_depth() == 0
+    if own_txn {
+        let begun = conn.begin()
+        if begun is .Err(msg) { return .Err(msg.clone()) }
+    }
+    let result = load_checked_inner(mut conn, first, probe, cap, what)
+    if own_txn {
+        match result {
+            .Ok(_) => {
+                let committed = conn.commit()
+                if committed is .Err(msg) {
+                    let _ = conn.rollback()
+                    return .Err(msg.clone())
+                }
+            },
+            .Err(_) => {
+                let _ = conn.rollback()
+            },
+        }
+    }
+    result
+}
+
+priv fn load_checked_inner(
+    mut conn: Connection,
+    first: Query,
+    probe: Query,
+    cap: u64,
+    what: str,
+) -> Result<Vec<Row>, str> needs { Sqlite } {
+    let rows = conn.query(first)
+    if rows is .Err(msg) { return .Err(msg.clone()) }
+    let found = match rows { .Ok(xs) => xs.clone(), .Err(_) => Vec.new<Row>() }
+    if found.len() > cap {
+        return .Err("${what} returned ${found.len()} rows over its ${cap} cap; refusing the unbounded result")
+    }
+    if found.len() == cap {
+        let extra = conn.query(probe)
+        if extra is .Err(msg) { return .Err(msg.clone()) }
+        let more = match extra { .Ok(xs) => xs.clone(), .Err(_) => Vec.new<Row>() }
+        if !more.is_empty() {
+            return .Err("${what} exceeds ${cap} rows; refusing silent truncation, narrow the query or page with paginate()")
+        }
+    }
+    .Ok(found)
 }
 
 // ---------- relations ----------
@@ -344,44 +506,82 @@ pub fn many_to_many(from_table: str, to_table: str, pivot_table: str, pivot_fore
 
 pub fn Relation.kind_name(r: Relation) -> str { r.kind.clone() }
 
-// Query for the related rows of one record. `key` is the record's
-// local_key value (has_many/has_one/many_to_many) or its foreign_key
-// value (belongs_to). Always bound as a parameter.
-pub fn Relation.query_for(r: Relation, key: Value) -> Result<Query, str> {
-    if !r.error.is_empty() { return .Err(r.error.clone()) }
-    if key is .Null { return .Err("relation key must not be NULL") }
-    if r.kind == "has_many" {
-        return select(r.to_table).where_eq(r.foreign_key, key).limit(max_limit()).build()
+// Uncapped related-rows select for one record; callers add the
+// cap (and, for load(), the sentinel probe past it). Errors ride
+// the Select error channel, like Model.base_select.
+priv fn Relation.base_select_for(r: Relation, key: Value) -> Select {
+    if !r.error.is_empty() {
+        let q = select(r.to_table)
+        q.error = r.error.clone()
+        return q
     }
-    if r.kind == "has_one" {
-        return select(r.to_table).where_eq(r.foreign_key, key).limit(1).build()
+    if key is .Null {
+        let q = select(r.to_table)
+        q.error = "relation key must not be NULL"
+        return q
+    }
+    if r.kind == "has_many" || r.kind == "has_one" {
+        return select(r.to_table).where_eq(r.foreign_key, key)
     }
     if r.kind == "belongs_to" {
-        return select(r.to_table).where_eq(r.local_key, key).limit(1).build()
+        return select(r.to_table).where_eq(r.local_key, key)
     }
     if r.kind == "many_to_many" {
         return select(r.to_table)
             .column("${r.to_table}.*")
             .join(r.pivot_table, "${r.pivot_table}.${r.pivot_related_key}", "${r.to_table}.${r.local_key}")
             .where_eq("${r.pivot_table}.${r.pivot_foreign_key}", key)
-            .limit(max_limit())
-            .build()
     }
-    .Err("unknown relation kind: ${r.kind}")
+    let q = select(r.to_table)
+    q.error = "unknown relation kind: ${r.kind}"
+    q
 }
 
-// Eager loading: one query for many parents (WHERE fk IN (?, ?, ...))
-// instead of one query per parent. Pair with group_rows_by().
-pub fn Relation.eager_query(r: Relation, keys: Vec<Value>) -> Result<Query, str> {
-    if !r.error.is_empty() { return .Err(r.error.clone()) }
+priv fn Relation.cap(r: Relation) -> u64 {
+    if r.kind == "has_one" || r.kind == "belongs_to" { 1 } else { max_limit() }
+}
+
+// Query for the related rows of one record. `key` is the record's
+// local_key value (has_many/has_one/many_to_many) or its foreign_key
+// value (belongs_to). Always bound as a parameter. The query is
+// capped (max_limit(), or 1 for has_one/belongs_to): executing it
+// directly cannot distinguish a full cap from truncation, so
+// prefer load(), which probes one row past the cap and errors
+// instead of silently returning a prefix.
+pub fn Relation.query_for(r: Relation, key: Value) -> Result<Query, str> {
+    r.base_select_for(key).limit(r.cap()).build()
+}
+
+// Load the related rows of one record, refusing silent truncation
+// past the cap (see query_for). For has_one/belongs_to a second
+// matching row is an error, not an arbitrary first row.
+pub fn Relation.load(r: Relation, mut conn: Connection, key: Value) -> Result<Vec<Row>, str> needs { Sqlite } {
+    let cap = r.cap()
+    let first = r.base_select_for(key.clone()).limit(cap).build()
+    if first is .Err(msg) { return .Err(msg.clone()) }
+    let probe = r.base_select_for(key).limit(1).offset(cap).build()
+    if probe is .Err(msg) { return .Err(msg.clone()) }
+    load_checked(mut conn, ok_query(first), ok_query(probe), cap, "relation ${r.kind} load")
+}
+
+priv fn Relation.base_eager_select(r: Relation, keys: Vec<Value>) -> Select {
+    if !r.error.is_empty() {
+        let q = select(r.to_table)
+        q.error = r.error.clone()
+        return q
+    }
     for key in keys {
-        if key is .Null { return .Err("relation key must not be NULL") }
+        if key is .Null {
+            let q = select(r.to_table)
+            q.error = "relation key must not be NULL"
+            return q
+        }
     }
     if r.kind == "has_many" || r.kind == "has_one" {
-        return select(r.to_table).where_in(r.foreign_key, keys).limit(max_limit()).build()
+        return select(r.to_table).where_in(r.foreign_key, keys)
     }
     if r.kind == "belongs_to" {
-        return select(r.to_table).where_in(r.local_key, keys).limit(max_limit()).build()
+        return select(r.to_table).where_in(r.local_key, keys)
     }
     if r.kind == "many_to_many" {
         return select(r.to_table)
@@ -389,10 +589,29 @@ pub fn Relation.eager_query(r: Relation, keys: Vec<Value>) -> Result<Query, str>
             .column("${r.pivot_table}.${r.pivot_foreign_key}")
             .join(r.pivot_table, "${r.pivot_table}.${r.pivot_related_key}", "${r.to_table}.${r.local_key}")
             .where_in("${r.pivot_table}.${r.pivot_foreign_key}", keys)
-            .limit(max_limit())
-            .build()
     }
-    .Err("unknown relation kind: ${r.kind}")
+    let q = select(r.to_table)
+    q.error = "unknown relation kind: ${r.kind}"
+    q
+}
+
+// Eager loading: one query for many parents (WHERE fk IN (?, ?, ...))
+// instead of one query per parent. Pair with group_rows_by(). The
+// cap is max_limit() across ALL parents combined, so executing
+// this directly can silently drop whole parents' children; prefer
+// load_eager(), which probes past the cap and errors.
+pub fn Relation.eager_query(r: Relation, keys: Vec<Value>) -> Result<Query, str> {
+    r.base_eager_select(keys).limit(max_limit()).build()
+}
+
+// Load eager rows for many parents, refusing silent truncation
+// past the combined max_limit() cap (see eager_query).
+pub fn Relation.load_eager(r: Relation, mut conn: Connection, keys: Vec<Value>) -> Result<Vec<Row>, str> needs { Sqlite } {
+    let first = r.base_eager_select(keys.clone()).limit(max_limit()).build()
+    if first is .Err(msg) { return .Err(msg.clone()) }
+    let probe = r.base_eager_select(keys).limit(1).offset(max_limit()).build()
+    if probe is .Err(msg) { return .Err(msg.clone()) }
+    load_checked(mut conn, ok_query(first), ok_query(probe), max_limit(), "relation ${r.kind} eager load")
 }
 
 // Group eager-loaded rows by their foreign-key value (display form),

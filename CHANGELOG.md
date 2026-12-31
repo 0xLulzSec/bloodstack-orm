@@ -5,6 +5,96 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
+### Changed (wave-3 hardening)
+
+- `count_query`/`exists_query` wrap the whole select as a subquery:
+  DISTINCT, GROUP BY, HAVING, LIMIT and OFFSET are honored instead
+  of refused or dropped. `count_query` counts the rows `build()`
+  would return (limit caps it); `exists_query` always returns one
+  0/1 row. SQL shape changed accordingly.
+- `Query.debug()` is redacted (parameter kinds only);
+  `debug_unsafe_with_params()` is the explicit full-value form.
+- Driver prepares with explicit byte length, refuses named
+  parameters (`:x`/`@x`/`$x`/`?NNN`, anonymous `?` only), reports
+  `sqlite3_error_offset` on prepare failure, and no longer echoes
+  trailing SQL in errors.
+- Null-safe comparisons: `where_distinct_from`,
+  `where_not_distinct_from`, `where_ne_or_null` (plus `or_` forms)
+  on Select/Update/Delete.
+- Savepoints use per-connection monotonic names on an explicit
+  stack, never reused.
+- Typed pragma API: `foreign_keys`/`set_foreign_keys` (refused
+  inside a transaction), `journal_mode`, `busy_timeout`,
+  `user_version`/`set_user_version`, `integrity_check`,
+  `foreign_key_check`. No string pragma API.
+- Migrations: duplicate names refused;
+  `Migration.foreign_keys_off()` for table rebuilds disables FK
+  before the lock, runs `foreign_key_check` before COMMIT, and
+  restores FK ON on every exit. The flag is part of the checksum,
+  so checksums computed by earlier unreleased builds differ.
+
+### Security
+
+- The FFI service is now private: `priv shareable extern service
+  Sqlite`, with consumers wiring the public `SqliteLive` layer
+  (`provide { bloodstack_orm.SqliteLive }`, helpers
+  `needs { bloodstack_orm.SqliteLive }`). Its raw operations
+  (`memcpy`/`strlen`, raw sqlite3 handles) are unreachable from a
+  consumer package, proven by the compile-fail fixture in
+  `fixtures/` (`fixtures/check.sh` also checks a compile-pass
+  consumer using the supported wiring).
+- Vendored SQLite upgraded 3.50.4 → 3.55.0. The old pin was in
+  the WAL-reset bug range (through 3.51.2) while the driver forces
+  WAL. `vendor/` gained `verify.sh`, `split.py` and an SBOM
+  (`sbom.cdx.json`); tests assert version, source id and compile
+  options. Build flags add `SQLITE_DQS=0` (a double-quoted typo is
+  an error, never a string literal), `SQLITE_TRUSTED_SCHEMA=0`,
+  `SQLITE_DEFAULT_FOREIGN_KEYS=1`, `SQLITE_MAX_ATTACHED=0` and
+  `SQLITE_SECURE_DELETE=1`; FFI symbols are an exact list, no
+  wildcard.
+- `Connection` is linear and `close()` consumes it: copying,
+  double-close and use-after-close are compile errors. Close
+  rolls back an open transaction explicitly. Transaction depth is
+  capped and checked against SQLite autocommit state;
+  `begin_immediate()` is a first-class operation.
+- History retains SQL with parameter values redacted to NULL;
+  `queue_result`/`queue_rows`/`fail_next` refuse on a real sqlite
+  connection (recording driver only).
+- Migrator: `applied()` is truly read-only (creates nothing,
+  upgrades nothing); an empty checksum in a table that already
+  had a checksum column is refused instead of backfilled (only a
+  genuine pre-checksum table is backfilled, once, under the lock);
+  malformed checksums are refused; applied rows are read one past
+  the definition cap so unknown rows cannot hide behind
+  truncation.
+
+### Changed
+
+- `Connection.open` uses `sqlite3_open_v2` (no URI interpretation)
+  and verifies the pragmas it sets by reading them back, including
+  that journal mode really became WAL. New
+  `Connection.open_readonly(path)` opens an existing database
+  read-only and creates nothing.
+- `Where.sql()` returns `Result` and propagates validation errors;
+  conditions after an error are not added; OR is parenthesized
+  left-associatively as written instead of following SQL
+  precedence. Quoting is fail-closed everywhere (no raw fallback).
+- `having_count` twice, `SUM(*)`-style aggregates, insert
+  mode mixing (`set` vs `columns`/`add_row`) and setting conflict
+  handling twice are builder errors. `count_query` refuses
+  DISTINCT/GROUP BY/HAVING/LIMIT/OFFSET and `exists_query` refuses
+  LIMIT/OFFSET instead of half-honoring them.
+- Model save/destroy require exactly one affected row (lost
+  updates are errors) and refuse changing a persisted record's
+  primary key. `rows_affected`/`last_insert_id` are only reported
+  for the statement kinds they belong to.
+- New literal LIKE family (`where_like_literal`, `where_contains`,
+  `where_starts_with`, `where_ends_with`) with escaping and
+  `ESCAPE '\'`; Update/Delete gained the missing WHERE variants
+  (`where_not_in`, `where_between`, `where_like`,
+  `where_contains`, `or_where_eq`, `where_not_null`).
+
+
 - Library shape for registry listing: removed `entry` from the
   library manifest, declared `caps: []` (smallest true set; see manifest),
   moved the example program to the `examples/` workspace member, and pinned

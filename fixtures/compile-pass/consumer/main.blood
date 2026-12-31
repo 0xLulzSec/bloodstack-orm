@@ -1,0 +1,34 @@
+namespace orm_compile_pass_consumer
+
+// Positive control for fixtures/check.sh: the supported consumer
+// wiring. The root provides the public SqliteLive layer, helpers
+// name it in `needs`, and the linear Connection is closed exactly
+// once via defer. This package MUST compile.
+
+fn helper(mut conn: bloodstack_orm.Connection) -> Result<u64, str>
+    needs { bloodstack_orm.SqliteLive }
+{
+    let q = bloodstack_orm.select("users").count_query()
+    match q {
+        .Err(m) => .Err(m),
+        .Ok(query) => match conn.query_int(query) {
+            .Err(m) => .Err(m),
+            .Ok(_) => .Ok(conn.history_len()),
+        },
+    }
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { bloodstack_orm.SqliteLive } {
+        let conn = match bloodstack_orm.Connection.open(":memory:") {
+            .Ok(c) => move c,
+            .Err(msg) => {
+                std.sys.Stdio.write_out("open failed: ${msg}\n")?
+                return
+            },
+        }
+        defer bloodstack_orm.Connection.close(move conn)
+        std.sys.Stdio.write_out("sqlite ${bloodstack_orm.sqlite_version()}\n")?
+        let _ = helper(mut conn)
+    }
+}

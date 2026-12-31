@@ -1,0 +1,9 @@
+Package {
+    name: "orm_compile_fail_consumer"
+    version: "0.1.0"
+    entry: "orm_compile_fail_consumer.main"
+    caps: [.Stdio]
+    deps: [
+        Dep { name: "bloodstack_orm", source: .Path { path: "../bloodstack_orm" }, caps: [], allow_ffi: true }
+    ]
+}

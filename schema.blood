@@ -159,7 +159,7 @@ priv fn Table.fail(move t: Table, msg: str) -> Table {
 
 pub fn Table.column(move t: Table, column: Column) -> Table {
     for existing in t.columns {
-        if existing.name == column.name {
+        if ident_equal_ci(existing.name, column.name) {
             return t.fail("duplicate column: ${column.name}")
         }
     }
@@ -190,7 +190,7 @@ pub fn Table.build(t: Table, if_not_exists: bool) -> Result<Query, str> {
     for c in t.columns {
         let rendered = c.sql()
         if rendered is .Err(m) { return .Err(m.clone()) }
-        parts.push(ok_str(rendered, ""))
+        parts.push(ok_or_empty(rendered))
     }
     for fk in t.foreign_keys { parts.push(fk.clone()) }
     let guard = if if_not_exists { " IF NOT EXISTS" } else { "" }
@@ -214,22 +214,14 @@ pub fn create_index(name: str, table: str, columns: Vec<str>, unique: bool, if_n
     for c in columns {
         if !valid_identifier(c) { return .Err("invalid identifier: ${c}") }
     }
-    let i: u64 = 0
-    loop {
-        if i >= columns.len() { break }
-        let j = i + 1
-        loop {
-            if j >= columns.len() { break }
-            if columns[i] == columns[j] {
-                return .Err("duplicate index column: ${columns[i]}")
-            }
-            j = j + 1
-        }
-        i = i + 1
+    if list_has_dup_ci(columns) {
+        return .Err("duplicate index column")
     }
     let uniq = if unique { " UNIQUE" } else { "" }
     let guard = if if_not_exists { " IF NOT EXISTS" } else { "" }
-    let sql = "CREATE${uniq} INDEX${guard} \"${name}\" ON \"${table}\" (${quoted_list(columns)})"
+    let cols_q = quoted_list(columns)
+    if cols_q is .Err(m) { return .Err(m.clone()) }
+    let sql = "CREATE${uniq} INDEX${guard} \"${name}\" ON \"${table}\" (${ok_or_empty(cols_q)})"
     query_make(sql, Vec.new<Value>()).validate()
 }
 
@@ -243,7 +235,7 @@ pub fn add_column(table: str, column: Column) -> Result<Query, str> {
     if !valid_identifier(table) { return .Err("invalid identifier: ${table}") }
     let rendered = column.sql()
     if rendered is .Err(m) { return .Err(m.clone()) }
-    query_make("ALTER TABLE \"${table}\" ADD COLUMN ${ok_str(rendered, "")}", Vec.new<Value>()).validate()
+    query_make("ALTER TABLE \"${table}\" ADD COLUMN ${ok_or_empty(rendered)}", Vec.new<Value>()).validate()
 }
 
 pub fn rename_table(from: str, to: str) -> Result<Query, str> {
@@ -290,6 +282,7 @@ pub struct Migration {
     priv up: Vec<Query>
     priv down: Vec<Query>
     priv error: str
+    priv fk_off: bool
 }
 
 pub fn Migration.new(version: i64, name: str) -> Migration {
@@ -317,15 +310,30 @@ pub fn Migration.new(version: i64, name: str) -> Migration {
         up: Vec.new<Query>(),
         down: Vec.new<Query>(),
         error: err,
+        fk_off: false,
     }
+}
+
+// Table-rebuild migrations (the SQLite 12-step protocol) need
+// foreign_keys OFF before BEGIN — the pragma is a no-op inside a
+// transaction. apply() then disables FK enforcement before taking
+// the migration lock, runs PRAGMA foreign_key_check before COMMIT
+// (a violation rolls the whole run back), and restores FK ON on
+// every exit path. The flag is part of the checksum.
+pub fn Migration.foreign_keys_off(move m: Migration) -> Migration {
+    m.fk_off = true
+    m
 }
 
 pub fn Migration.version(m: Migration) -> i64 { m.version }
 pub fn Migration.name(m: Migration) -> str { m.name.clone() }
 
 pub fn Migration.add_up(move m: Migration, q: Query) -> Migration {
-    if m.up.len() >= 1000 && m.error.is_empty() {
-        m.error = "migration up query count exceeds 1000"
+    if m.up.len() >= 1000 {
+        if m.error.is_empty() {
+            m.error = "migration up query count exceeds 1000"
+        }
+        return m
     }
     let checked = q.validate()
     if checked is .Err(msg) && m.error.is_empty() { m.error = msg.clone() }
@@ -334,8 +342,11 @@ pub fn Migration.add_up(move m: Migration, q: Query) -> Migration {
 }
 
 pub fn Migration.add_down(move m: Migration, q: Query) -> Migration {
-    if m.down.len() >= 1000 && m.error.is_empty() {
-        m.error = "migration down query count exceeds 1000"
+    if m.down.len() >= 1000 {
+        if m.error.is_empty() {
+            m.error = "migration down query count exceeds 1000"
+        }
+        return m
     }
     let checked = q.validate()
     if checked is .Err(msg) && m.error.is_empty() { m.error = msg.clone() }
@@ -403,6 +414,7 @@ pub fn Migration.checksum(m: Migration) -> str {
     head.push_u64_le(m.up.len())
     head.push_u64_le(m.down.len())
     h.update(b"bloodstack-orm migration v1")
+    if m.fk_off { h.update(b"fk:off") } else { h.update(b"fk:on") }
     h.update(head)
     h.update(version_bytes)
     h.update(name_bytes)
@@ -447,11 +459,12 @@ pub fn Migrator.ensure_table_query() -> Query {
 }
 
 pub fn Migrator.applied_query() -> Result<Query, str> {
-    select("schema_migrations")
-        .column("version").column("name").column("checksum")
-        .order_by("version", "asc")
-        .limit(max_limit())
-        .build()
+    // One row past the 10000-definition cap: a database holding
+    // more applied rows than definitions must surface the extra
+    // row to verify_applied, not truncate it away.
+    .Ok(query_make(
+        "SELECT \"version\", \"name\", \"checksum\" FROM \"schema_migrations\" ORDER BY \"version\" ASC LIMIT 10001",
+        Vec.new<Value>()))
 }
 
 pub fn Migrator.record_query(migration: Migration) -> Result<Query, str> {
@@ -508,6 +521,13 @@ priv fn Migrator.checked_definitions(m: Migrator, require_up: bool) -> Result<Ve
             return .Err("migration ${mig.version} (${mig.name}) has no up queries")
         }
     }
+    for a in m.migrations {
+        for b in m.migrations {
+            if a.version != b.version && a.name == b.name {
+                return .Err("duplicate migration name: ${a.name}")
+            }
+        }
+    }
     let sorted = sorted_migrations(m.migrations)
     let i: u64 = 0
     loop {
@@ -531,6 +551,19 @@ pub fn Migrator.pending(m: Migrator, applied: Vec<i64>) -> Result<Vec<Migration>
         if !version_applied(applied, mig.version) { out.push(mig.clone()) }
     }
     .Ok(out)
+}
+
+priv fn valid_checksum_format(checksum: str) -> bool {
+    if checksum.len() != 71 || !checksum.starts_with("blake3:") { return false }
+    let i: u64 = 7
+    loop {
+        if i >= checksum.len() { break }
+        let b = checksum.byte(i)
+        let hex = (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+        if !hex { return false }
+        i = i + 1
+    }
+    true
 }
 
 // Check stored rows against the definitions. Every applied row must
@@ -562,6 +595,8 @@ priv fn Migrator.verify_applied(
         }
         if row.checksum.is_empty() {
             legacy.push(row.version)
+        } else if !valid_checksum_format(row.checksum) {
+            return .Err("applied migration ${row.version} (${row.name}) has a malformed checksum; refusing to continue")
         } else if row.checksum != definition.checksum() {
             return .Err("applied migration ${row.version} (${row.name}) has changed since it was applied (checksum mismatch); refusing to continue")
         }
@@ -597,9 +632,12 @@ priv fn Migrator.read_applied(m: Migrator, mut conn: Connection) -> Result<Vec<A
     .Ok(out)
 }
 
-// Ensure schema_migrations exists with a checksum column. A table
-// created before checksums existed gains the column here; its rows
-// keep the empty checksum and are backfilled by the caller.
+// Ensure schema_migrations exists with a checksum column. Returns
+// true only when this call added the checksum column to a table
+// that predates checksums — the one genuine legacy case whose rows
+// may be backfilled. A checksum column that already existed with
+// empty values is not legacy; it is tampering or corruption and
+// locked_state refuses it.
 priv fn Migrator.ensure_table(m: Migrator, mut conn: Connection) -> Result<bool, str> needs { Sqlite } {
     let ensured = conn.execute(Migrator.ensure_table_query())
     if ensured is .Err(msg) { return .Err(msg.clone()) }
@@ -607,9 +645,9 @@ priv fn Migrator.ensure_table(m: Migrator, mut conn: Connection) -> Result<bool,
         "PRAGMA table_info(\"schema_migrations\")", Vec.new<Value>()))
     if info is .Err(msg) { return .Err(msg.clone()) }
     let rows = match info { .Ok(xs) => xs.clone(), .Err(_) => Vec.new<Row>() }
-    if rows.is_empty() { return .Ok(true) }
+    if rows.is_empty() { return .Ok(false) }
     for row in rows {
-        if (row.text("name") ?? "") == "checksum" { return .Ok(true) }
+        if (row.text("name") ?? "") == "checksum" { return .Ok(false) }
     }
     let altered = conn.execute(query_make(
         "ALTER TABLE \"schema_migrations\" ADD COLUMN \"checksum\" TEXT NOT NULL DEFAULT ''",
@@ -628,6 +666,7 @@ priv fn Migrator.locked_state(
 ) -> Result<Vec<AppliedMigration>, str> needs { Sqlite } {
     let ensured = m.ensure_table(mut conn)
     if ensured is .Err(msg) { return .Err(msg.clone()) }
+    let checksum_column_added = match ensured { .Ok(b) => b, .Err(_) => false }
     let applied = m.read_applied(mut conn)
     if applied is .Err(msg) { return .Err(msg.clone()) }
     let rows = match applied { .Ok(xs) => xs.clone(), .Err(_) => Vec.new<AppliedMigration>() }
@@ -637,6 +676,9 @@ priv fn Migrator.locked_state(
     let verified = m.verify_applied(definitions, rows)
     if verified is .Err(msg) { return .Err(msg.clone()) }
     let legacy = match verified { .Ok(xs) => xs.clone(), .Err(_) => Vec.new<i64>() }
+    if !legacy.is_empty() && !checksum_column_added {
+        return .Err("applied migration ${legacy[0]} has an empty checksum in a table that already had a checksum column; refusing to backfill (possible tampering)")
+    }
     for version in legacy {
         for definition in definitions {
             if definition.version == version {
@@ -653,12 +695,97 @@ priv fn Migrator.locked_state(
     .Ok(rows)
 }
 
+// Sentinel errors from the locked sections: the FK-off window
+// opened (or not) before BEGIN turned out not to match the work
+// actually pending inside the lock, so the attempt rolled back
+// untouched and the caller retries with the window the locked
+// state requires. Exact-match only; migration failures are wrapped
+// with their version, so user SQL cannot forge this.
+priv fn fk_window_retry(needs_off: bool) -> str {
+    if needs_off { "bloodstack-orm:fk-window-retry:on" }
+    else { "bloodstack-orm:fk-window-retry:off" }
+}
+
 // Apply every pending migration under the migration lock, in version
 // order, together with their schema_migrations records. Stored state
 // is read and verified inside the lock first; a changed applied
 // migration, a held lock, or any failing query aborts the whole run
 // with nothing applied. Returns the versions applied by this call.
+//
+// The FK-off window opens only when a PENDING migration needs it,
+// not merely because some already-applied definition once did:
+// opening it for a normal run changes that run's semantics (a
+// parent delete that should CASCADE instead orphans children and
+// fails foreign_key_check). Pending-ness is estimated from a
+// pre-lock read and re-checked inside the lock; if a concurrent
+// migrator changed the pending set in between, the attempt rolls
+// back and retries with the correct window.
 pub fn Migrator.apply(m: Migrator, mut conn: Connection) -> Result<Vec<i64>, str> needs { Sqlite } {
+    let checked = m.checked_definitions(true)
+    if checked is .Err(msg) { return .Err(msg.clone()) }
+    let definitions = match checked { .Ok(xs) => xs.clone(), .Err(_) => Vec.new<Migration>() }
+    let needs_fk_off = false
+    let any_fk_off = false
+    for mig in definitions { if mig.fk_off { any_fk_off = true } }
+    // No fk_off definition at all: the window certainly stays
+    // shut, so skip the pre-lock read entirely.
+    if any_fk_off { match m.applied(mut conn) {
+        .Ok(rows) => {
+            if rows.len() <= definitions.len() {
+                let i = rows.len()
+                loop {
+                    if i >= definitions.len() { break }
+                    if definitions[i].fk_off { needs_fk_off = true }
+                    i = i + 1
+                }
+            } else {
+                for mig in definitions { if mig.fk_off { needs_fk_off = true } }
+            }
+        },
+        // Unreadable/legacy stored state: fall back to any
+        // definition; the locked section reports the real error,
+        // and its window re-check still guards the direction
+        // that matters.
+        .Err(_) => {
+            for mig in definitions { if mig.fk_off { needs_fk_off = true } }
+        },
+    } }
+    let attempt: u64 = 0
+    loop {
+        attempt = attempt + 1
+        if needs_fk_off {
+            let off = conn.set_foreign_keys(false)
+            if off is .Err(msg) { return .Err(msg.clone()) }
+        }
+        let result = m.apply_locked(mut conn, definitions.clone(), needs_fk_off)
+        if needs_fk_off {
+            let restored = conn.set_foreign_keys(true)
+            if restored is .Err(msg) {
+                match result {
+                    .Err(orig) => return .Err("${orig}; also restoring foreign_keys=ON failed: ${msg}"),
+                    .Ok(_) => return .Err("migration run finished but restoring foreign_keys=ON failed: ${msg}"),
+                }
+            }
+        }
+        let retry: Option<bool> = match result {
+            .Err(msg) => if msg == fk_window_retry(true) { .Some(true) }
+                else if msg == fk_window_retry(false) { .Some(false) }
+                else { .None },
+            .Ok(_) => .None,
+        }
+        match retry {
+            .Some(actual) => {
+                if attempt >= 3 {
+                    return .Err("foreign_keys window kept changing under the migration lock; a concurrent migrator is active, retry the run")
+                }
+                needs_fk_off = actual
+            },
+            .None => return result,
+        }
+    }
+}
+
+priv fn Migrator.apply_locked(m: Migrator, mut conn: Connection, definitions: Vec<Migration>, fk_off: bool) -> Result<Vec<i64>, str> needs { Sqlite } {
     let checked = m.checked_definitions(true)
     if checked is .Err(msg) { return .Err(msg.clone()) }
     let definitions = match checked { .Ok(xs) => xs.clone(), .Err(_) => Vec.new<Migration>() }
@@ -670,6 +797,18 @@ pub fn Migrator.apply(m: Migrator, mut conn: Connection) -> Result<Vec<i64>, str
         return .Err(msg.clone())
     }
     let applied = match state { .Ok(xs) => xs.clone(), .Err(_) => Vec.new<AppliedMigration>() }
+    // Window re-check against the locked pending set (see apply).
+    let actual_needs_off = false
+    let p = applied.len()
+    loop {
+        if p >= definitions.len() { break }
+        if definitions[p].fk_off { actual_needs_off = true }
+        p = p + 1
+    }
+    if actual_needs_off != fk_off {
+        let _ = conn.rollback()
+        return .Err(fk_window_retry(actual_needs_off))
+    }
     let done = Vec.new<i64>()
     let i = applied.len()
     loop {
@@ -695,6 +834,18 @@ pub fn Migrator.apply(m: Migrator, mut conn: Connection) -> Result<Vec<i64>, str
         done.push(mig.version)
         i = i + 1
     }
+    if fk_off {
+        let violations = conn.foreign_key_check()
+        if violations is .Err(msg) {
+            let _ = conn.rollback()
+            return .Err(msg.clone())
+        }
+        let bad = match violations { .Ok(xs) => xs.clone(), .Err(_) => Vec.new<str>() }
+        if !bad.is_empty() {
+            let _ = conn.rollback()
+            return .Err("foreign_key_check failed after migration run: ${bad[0]} (${bad.len()} violation(s)); whole run rolled back")
+        }
+    }
     let committed = conn.commit()
     if committed is .Err(msg) {
         let _ = conn.rollback()
@@ -711,6 +862,64 @@ pub fn Migrator.rollback_last(m: Migrator, mut conn: Connection) -> Result<Optio
     let checked = m.checked_definitions(true)
     if checked is .Err(msg) { return .Err(msg.clone()) }
     let definitions = match checked { .Ok(xs) => xs.clone(), .Err(_) => Vec.new<Migration>() }
+    // The down side of a table-rebuild migration needs the same
+    // foreign_keys OFF window its up side had; rolling back with
+    // FK on lets DROP TABLE cascade-delete child rows (or fail)
+    // instead of rebuilding. Only the highest-applied migration's
+    // flag opens the window, though: an older fk_off definition
+    // must not change a normal rollback's CASCADE semantics.
+    // Highest-applied is estimated pre-lock and re-checked inside
+    // it, retrying with the correct window on a race (see apply),
+    // with foreign_key_check before COMMIT as the fail-closed gate.
+    let needs_fk_off = false
+    let any_fk_off = false
+    for mig in definitions { if mig.fk_off { any_fk_off = true } }
+    if any_fk_off { match m.applied(mut conn) {
+        .Ok(rows) => {
+            if !rows.is_empty() && rows.len() <= definitions.len() {
+                needs_fk_off = definitions[rows.len() - 1].fk_off
+            }
+        },
+        .Err(_) => {
+            for mig in definitions { if mig.fk_off { needs_fk_off = true } }
+        },
+    } }
+    let attempt: u64 = 0
+    loop {
+        attempt = attempt + 1
+        if needs_fk_off {
+            let off = conn.set_foreign_keys(false)
+            if off is .Err(msg) { return .Err(msg.clone()) }
+        }
+        let result = m.rollback_locked(mut conn, definitions.clone(), needs_fk_off)
+        if needs_fk_off {
+            let restored = conn.set_foreign_keys(true)
+            if restored is .Err(msg) {
+                match result {
+                    .Err(orig) => return .Err("${orig}; also restoring foreign_keys=ON failed: ${msg}"),
+                    .Ok(_) => return .Err("migration rollback finished but restoring foreign_keys=ON failed: ${msg}"),
+                }
+            }
+        }
+        let retry: Option<bool> = match result {
+            .Err(msg) => if msg == fk_window_retry(true) { .Some(true) }
+                else if msg == fk_window_retry(false) { .Some(false) }
+                else { .None },
+            .Ok(_) => .None,
+        }
+        match retry {
+            .Some(actual) => {
+                if attempt >= 3 {
+                    return .Err("foreign_keys window kept changing under the migration lock; a concurrent migrator is active, retry the rollback")
+                }
+                needs_fk_off = actual
+            },
+            .None => return result,
+        }
+    }
+}
+
+priv fn Migrator.rollback_locked(m: Migrator, mut conn: Connection, definitions: Vec<Migration>, fk_off: bool) -> Result<Option<i64>, str> needs { Sqlite } {
     let begun = connection_begin_immediate(mut conn)
     if begun is .Err(msg) { return .Err(msg.clone()) }
     let state = m.locked_state(mut conn)
@@ -719,6 +928,16 @@ pub fn Migrator.rollback_last(m: Migrator, mut conn: Connection) -> Result<Optio
         return .Err(msg.clone())
     }
     let applied = match state { .Ok(xs) => xs.clone(), .Err(_) => Vec.new<AppliedMigration>() }
+    // Window re-check against the locked highest-applied (see
+    // rollback_last): a race must not roll a rebuild back with FK
+    // on, nor a normal migration with FK off.
+    let actual_needs_off = !applied.is_empty()
+        && applied.len() <= definitions.len()
+        && definitions[applied.len() - 1].fk_off
+    if actual_needs_off != fk_off {
+        let _ = conn.rollback()
+        return .Err(fk_window_retry(actual_needs_off))
+    }
     if applied.is_empty() {
         let committed = conn.commit()
         if committed is .Err(msg) { return .Err(msg.clone()) }
@@ -746,6 +965,18 @@ pub fn Migrator.rollback_last(m: Migrator, mut conn: Connection) -> Result<Optio
         let _ = conn.rollback()
         return .Err("rollback of migration ${mig.version} failed: ${msg}")
     }
+    if fk_off {
+        let violations = conn.foreign_key_check()
+        if violations is .Err(msg) {
+            let _ = conn.rollback()
+            return .Err(msg.clone())
+        }
+        let bad = match violations { .Ok(xs) => xs.clone(), .Err(_) => Vec.new<str>() }
+        if !bad.is_empty() {
+            let _ = conn.rollback()
+            return .Err("foreign_key_check failed after migration rollback: ${bad[0]} (${bad.len()} violation(s)); whole rollback undone")
+        }
+    }
     let committed = conn.commit()
     if committed is .Err(msg) {
         let _ = conn.rollback()
@@ -755,17 +986,38 @@ pub fn Migrator.rollback_last(m: Migrator, mut conn: Connection) -> Result<Optio
 }
 
 // Applied migrations as stored, verified against the definitions.
-// Read-only: takes no lock and applies nothing.
+// Truly read-only: takes no lock, creates no table, adds no column.
+// A database without schema_migrations has nothing applied; a
+// pre-checksum table is an explicit error pointing at apply(),
+// which performs the upgrade under the migration lock.
 pub fn Migrator.applied(m: Migrator, mut conn: Connection) -> Result<Vec<AppliedMigration>, str> needs { Sqlite } {
     let checked = m.checked_definitions(true)
     if checked is .Err(msg) { return .Err(msg.clone()) }
     let definitions = match checked { .Ok(xs) => xs.clone(), .Err(_) => Vec.new<Migration>() }
-    let ensured = m.ensure_table(mut conn)
-    if ensured is .Err(msg) { return .Err(msg.clone()) }
+    let info = conn.query(query_make(
+        "PRAGMA table_info(\"schema_migrations\")", Vec.new<Value>()))
+    if info is .Err(msg) { return .Err(msg.clone()) }
+    let columns = match info { .Ok(xs) => xs.clone(), .Err(_) => Vec.new<Row>() }
+    if columns.is_empty() {
+        let verified = m.verify_applied(definitions, Vec.new<AppliedMigration>())
+        if verified is .Err(msg) { return .Err(msg.clone()) }
+        return .Ok(Vec.new<AppliedMigration>())
+    }
+    let has_checksum = false
+    for row in columns {
+        if (row.text("name") ?? "") == "checksum" { has_checksum = true }
+    }
+    if !has_checksum {
+        return .Err("schema_migrations predates checksums; run apply() to upgrade it under the migration lock")
+    }
     let applied = m.read_applied(mut conn)
     if applied is .Err(msg) { return .Err(msg.clone()) }
     let rows = match applied { .Ok(xs) => xs.clone(), .Err(_) => Vec.new<AppliedMigration>() }
     let verified = m.verify_applied(definitions, rows)
     if verified is .Err(msg) { return .Err(msg.clone()) }
+    let legacy = match verified { .Ok(xs) => xs.clone(), .Err(_) => Vec.new<i64>() }
+    if !legacy.is_empty() {
+        return .Err("applied migration ${legacy[0]} has an empty checksum; refusing to trust it")
+    }
     .Ok(rows)
 }

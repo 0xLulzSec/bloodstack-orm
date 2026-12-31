@@ -13,7 +13,7 @@ fn must_query(r: Result<Query, str>) -> Query {
 
 fn must_open(path: str) -> Connection needs { Sqlite } {
     match Connection.open(path) {
-        .Ok(c) => c.clone(),
+        .Ok(c) => move c,
         .Err(m) => {
             assert m.is_empty()
             Connection.recording()
@@ -68,7 +68,7 @@ fn fresh_users(mut conn: Connection) needs { Sqlite } {
 
 test "sqlite linked library is the pinned version" {
     provide { Sqlite } {
-        assert sqlite_version() == "3.50.4"
+        assert sqlite_version() == "3.55.0"
     }
 }
 
@@ -157,11 +157,10 @@ test "sqlite crud against a real database file" {
         assert multi is .Err(_)
         assert count_rows(mut conn, "users") == 1
 
+        // close() consumes the connection: using it afterwards is
+        // a compile error (see fixtures/compile-fail), not a
+        // runtime error path.
         conn.close()
-        assert !conn.is_open()
-        let after_close = conn.execute(must_query(
-            select("users").count_query()))
-        assert after_close is .Err(_)
     }
 }
 
