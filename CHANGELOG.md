@@ -5,8 +5,20 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
-## [0.3.0] - 2027-01-01
-
+- Audit fixes (hardening/qc-pass): `Model.destroy` requires a
+  persisted record and `delete_query`/`destroy` refuse a primary
+  key changed after loading (dirty PK deleted the wrong row);
+  `Model.save_at` adopts an insert id only when the key is proven
+  a single-column `INTEGER PRIMARY KEY` rowid alias (TEXT/INT/
+  composite/WITHOUT ROWID keys must be set explicitly, rowid 0 is
+  adopted); `ExecResult.last_insert_id` is 0 for WITHOUT ROWID
+  inserts (trigger inserts never surface as an insert id, per
+  `sqlite3_last_insert_rowid` semantics); `group_rows_by` keys are the new
+  type-tagged `group_key(value)` (breaking: display-form keys such
+  as `"1"` merged Int/Text/Float/Bool/Null/Blob values); result
+  and queued-row byte caps now charge per-row/column/value
+  container overhead, so wide small-value results cannot retain
+  hundreds of MiB under the 64 MiB cap.
 - Audit fixes: `Query.placeholder_count` ignores `?` inside
   string literals/quoted identifiers/comments (so
   `default_text("what?")` validates); literal LIKE/GLOB patterns
@@ -201,10 +213,7 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   history pages capped at 100.
 - Negative tests for each bound in `security_tests.blood`.
 
-- Tested with Blood 0.0.28.
-
 ## [0.2.0] - Unreleased
-
 
 ### Added
 
@@ -220,9 +229,7 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   rollback, and transactions with savepoints against actual database
   files.
 
-
 ## [0.1.0] - 2026-12-31
-
 
 ### Added
 

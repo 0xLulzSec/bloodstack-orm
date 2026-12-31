@@ -281,6 +281,13 @@ pub fn Model.delete_query(m: Model, r: Record) -> Result<Query, str> {
     if !r.has(m.primary_key) || r.get(m.primary_key).is_null() {
         return .Err("cannot delete ${m.table} record without ${m.primary_key}")
     }
+    // A persisted record whose primary key was reassigned no
+    // longer names the row it was loaded from: deleting by the
+    // new value would delete a different row. Mirror
+    // update_query and refuse; reload the record to delete it.
+    if r.persisted && r.is_dirty(m.primary_key) {
+        return .Err("cannot delete ${m.table} record whose primary key ${m.primary_key} was changed after loading; reload it first")
+    }
     delete_from(m.table).where_eq(m.primary_key, r.get(m.primary_key)).build()
 }
 
@@ -341,6 +348,58 @@ pub fn Model.all_limited(m: Model, mut conn: Connection, limit: u64) -> Result<V
     }
 }
 
+
+// True only when the model's primary key is provably the rowid:
+// the table exists, is not WITHOUT ROWID, and exactly one column
+// carries pk=1 with declared type INTEGER (the rowid-alias rule;
+// INT PRIMARY KEY is not an alias and can store NULL).
+priv fn Model.pk_is_rowid_alias(m: Model, mut conn: Connection) -> Result<bool, str> needs { Sqlite } {
+    let ddl_rows = conn.query(query_make(
+        "SELECT \"sql\" FROM \"sqlite_temp_master\" WHERE \"type\" = 'table' AND \"name\" = ?",
+        one_text_param(m.table)))
+    let ddl = match ddl_rows {
+        .Err(msg) => return .Err(msg.clone()),
+        .Ok(rows) => if rows.is_empty() { "" } else { rows[0].text("sql") ?? "" },
+    }
+    let ddl = if !ddl.is_empty() { ddl } else {
+        let main_rows = conn.query(query_make(
+            "SELECT \"sql\" FROM \"sqlite_master\" WHERE \"type\" = 'table' AND \"name\" = ?",
+            one_text_param(m.table)))
+        match main_rows {
+            .Err(msg) => return .Err(msg.clone()),
+            .Ok(rows) => if rows.is_empty() { "" } else { rows[0].text("sql") ?? "" },
+        }
+    }
+    if ddl.is_empty() || ddl_without_rowid(ddl) { return .Ok(false) }
+    let info = conn.query(query_make(
+        "PRAGMA table_info(\"${m.table}\")", Vec.new<Value>()))
+    let rows = match info {
+        .Err(msg) => return .Err(msg.clone()),
+        .Ok(rows) => rows,
+    }
+    let pk_columns: u64 = 0
+    let alias = false
+    for row in rows {
+        let pk = row.int("pk") ?? 0
+        if pk > 0 {
+            pk_columns = pk_columns + 1
+            let name = row.text("name") ?? ""
+            let declared = row.text("type") ?? ""
+            if pk == 1 && ident_equal_ci(name, m.primary_key)
+                && ident_equal_ci(declared, "INTEGER") {
+                alias = true
+            }
+        }
+    }
+    .Ok(alias && pk_columns == 1)
+}
+
+priv fn one_text_param(value: str) -> Vec<Value> {
+    let params = Vec.new<Value>()
+    params.push(.Text(value.clone()))
+    params
+}
+
 // Insert when new, update only dirty columns when persisted. With
 // timestamps on, pass the current time as an ISO-8601 string; it is
 // bound as a parameter like every other value. After an insert, the
@@ -361,6 +420,25 @@ pub fn Model.save_at(m: Model, mut conn: Connection, mut r: Record, now: str) ->
     }
     let q = if work.persisted { m.update_query(work) } else { m.insert_query(work) }
     if q is .Err(msg) { return .Err(msg.clone()) }
+    // Adopting the driver's last insert id as the primary key is
+    // sound only when the key column IS the rowid (single-column
+    // INTEGER PRIMARY KEY on a rowid table). For a TEXT/INT/
+    // composite/WITHOUT ROWID key the insert would store NULL (or
+    // a caller-unknown key) while last_insert_id names the rowid
+    // or an earlier row -- the record would adopt another row's
+    // identity and later update/delete it. Refuse BEFORE inserting
+    // unless the schema proves the alias; set the key explicitly
+    // for non-rowid keys. The recording driver simulates the id,
+    // so it needs no schema.
+    let adopt_id = !work.persisted
+        && (!work.has(m.primary_key) || work.get(m.primary_key).is_null())
+    if adopt_id && conn.driver_name() == "sqlite" {
+        let alias = m.pk_is_rowid_alias(mut conn)
+        if alias is .Err(msg) { return .Err(msg.clone()) }
+        if !(match alias { .Ok(v) => v, .Err(_) => false }) {
+            return .Err("cannot save ${m.table} record without ${m.primary_key}: the column is not a single-column INTEGER PRIMARY KEY (rowid alias), so no insert id can be adopted; set ${m.primary_key} explicitly")
+        }
+    }
     let was_persisted = r.persisted
     let result = conn.execute(ok_query(q))
     if result is .Ok(res) {
@@ -375,9 +453,11 @@ pub fn Model.save_at(m: Model, mut conn: Connection, mut r: Record, now: str) ->
         // Success: adopt the stamped values, then the insert id.
         r.values = work.values.clone()
         if !was_persisted && (!r.has(m.primary_key) || r.get(m.primary_key).is_null()) {
-            if res.last_insert_id != 0 {
-                r.values.insert(m.primary_key.clone(), .Int(res.last_insert_id))
-            }
+            // Rowid 0 is a legitimate id (explicit 0 in an empty
+            // table, then auto-assigned reuse): the schema check
+            // above proved this id is the inserted row's key, so
+            // adopt it unconditionally instead of dropping 0.
+            r.values.insert(m.primary_key.clone(), .Int(res.last_insert_id))
         }
         r.persisted = true
         r.dirty = Vec.new<str>()
@@ -390,6 +470,14 @@ pub fn Model.save(m: Model, mut conn: Connection, mut r: Record) -> Result<ExecR
 }
 
 pub fn Model.destroy(m: Model, mut conn: Connection, mut r: Record) -> Result<ExecResult, str> needs { Sqlite } {
+    // destroy() deletes the row this record was loaded/saved as.
+    // A never-persisted record has no such row: a primary key set
+    // on it by hand names somebody else's row. (delete_query()
+    // remains the explicit by-key builder; delete_from() is the
+    // by-condition builder.)
+    if !r.persisted {
+        return .Err("cannot destroy a ${m.table} record that was never saved or loaded")
+    }
     let q = m.delete_query(r)
     if q is .Err(msg) { return .Err(msg.clone()) }
     let result = conn.execute(ok_query(q))
@@ -642,12 +730,71 @@ pub fn Relation.load_eager(r: Relation, mut conn: Connection, keys: Vec<Value>) 
     load_checked(mut conn, ok_query(first), ok_query(probe), max_limit(), "relation ${r.kind} eager load")
 }
 
-// Group eager-loaded rows by their foreign-key value (display form),
-// ready to attach to each parent record.
+// Injective, type-tagged group key for a Value. Display form is
+// NOT a key: Int 1, Text "1", Float 1.0, Bool true / Text "true",
+// Null / Text "NULL" and same-length Blobs all displayed alike and
+// merged into one bucket, attaching children to the wrong parent.
+// Text/blob payloads are length-prefixed / hex-encoded; floats are
+// keyed by exact sign/exponent/mantissa (so -0.0 groups with 0.0,
+// as values_equal sees them, and distinct floats never merge).
+pub fn group_key(v: Value) -> str {
+    match v {
+        .Null => "null:",
+        .Bool(b) => if b { "bool:true" } else { "bool:false" },
+        .Int(n) => "int:${n}",
+        .Float(f) => float_group_key(f),
+        .Text(s) => "text:${s.len()}:${s}",
+        .Blob(xs) => "blob:${xs.len()}:${hex_bytes(xs)}",
+    }
+}
+
+priv fn hex_bytes(xs: Vec<u8>) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.new()
+    for byte in xs {
+        out.push_byte(digits.byte(byte.to_u64() / 16))
+        out.push_byte(digits.byte(byte.to_u64() % 16))
+    }
+    // Hex digits are ASCII by construction; the sentinel keeps a
+    // hypothetical decode failure distinct instead of empty.
+    out.to_str() ?? "\u{0}"
+}
+
+priv fn float_group_key(f: f64) -> str {
+    if f != f { return "float:nan" }
+    if f == 0.0 { return "float:0" }
+    let big: f64 = 1.7976931348623157e308
+    if f > big { return "float:+inf" }
+    if f < -big { return "float:-inf" }
+    let sign = if f < 0.0 { "-" } else { "+" }
+    let a = if f < 0.0 { -f } else { f }
+    let exponent: i64 = 0
+    loop {
+        if a < 2.0 { break }
+        a = a / 2.0
+        exponent = exponent + 1
+    }
+    loop {
+        if a >= 1.0 { break }
+        a = a * 2.0
+        exponent = exponent - 1
+    }
+    // a in [1,2): a * 2^52 is the exact integer mantissa.
+    let mantissa = a * 4503599627370496.0
+    "float:${sign}${exponent}:${mantissa}"
+}
+
+// Group eager-loaded rows by their foreign-key value, ready to
+// attach to each parent record. Keys are group_key() of the value
+// (look a parent up with group_key(parent_fk)); a row missing the
+// column groups under "missing:", never with NULL keys.
 pub fn group_rows_by(rows: Vec<Row>, column: str) -> Map<str, Vec<Row>> {
     let groups = Map.new<str, Vec<Row>>()
     for row in rows {
-        let key = row.get(column).display()
+        let key = match row.get_opt(column) {
+            .Some(value) => group_key(value),
+            .None => "missing:",
+        }
         let bucket = groups.lookup(key) ?? Vec.new<Row>()
         bucket.push(row.clone())
         groups.insert(key, bucket)

@@ -256,15 +256,19 @@ pub fn Connection.queue_result(mut c: Connection, rows_affected: u64, last_inser
 pub fn max_queued_rows() -> u64 { 100000 }
 pub fn max_queued_bytes() -> u64 { 16777216 }
 
+// Same overhead-inclusive accounting as the sqlite result cap:
+// payload-only counting undercharged wide/small-value rows by an
+// order of magnitude (Vec slots, enum tags, allocation headers).
 priv fn queued_rows_bytes(rows: Vec<Row>) -> u64 {
     let total: u64 = 0
     for row in rows {
-        for name in row.columns { total = total + name.len() }
+        total = total + 128
+        for name in row.columns { total = total + name.len() + 64 }
         for value in row.values {
             match value {
-                .Text(t) => { total = total + t.len() },
-                .Blob(xs) => { total = total + xs.len() },
-                _ => { total = total + 8 },
+                .Text(t) => { total = total + t.len() + 72 },
+                .Blob(xs) => { total = total + xs.len() + 72 },
+                _ => { total = total + 72 },
             }
         }
     }
@@ -375,6 +379,14 @@ pub fn Connection.execute(mut c: Connection, q: Query) -> Result<ExecResult, str
                     c.last_insert_id = outcome.last_insert_id
                     return .Ok(ExecResult.new(outcome.rows_affected, outcome.last_insert_id))
                 }
+                // Defensive: if the rowid moved during a
+                // non-insert DML, the historical id tracks it
+                // while this statement's ExecResult id stays 0.
+                // (SQLite defines last_insert_rowid to ignore
+                // trigger inserts, so this normally does not fire.)
+                if outcome.rowid_changed {
+                    c.last_insert_id = outcome.last_insert_id
+                }
                 return .Ok(ExecResult.new(outcome.rows_affected, 0))
             },
         }
@@ -408,7 +420,7 @@ pub fn Connection.query(mut c: Connection, q: Query) -> Result<Vec<Row>, str> ne
         match ran {
             .Err(m) => return .Err(m),
             .Ok(outcome) => {
-                if outcome.insert_id_valid {
+                if outcome.insert_id_valid || outcome.rowid_changed {
                     c.last_insert_id = outcome.last_insert_id
                 }
                 return .Ok(outcome.rows)

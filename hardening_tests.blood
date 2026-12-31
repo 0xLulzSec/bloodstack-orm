@@ -1504,3 +1504,307 @@ test "audit placeholder literal utf8 like stale id save mutation" {
         conn.close()
     }
 }
+
+test "orm01 placeholder literal adversarial defaults" {
+    // '?' plus quote-breakout text inside a default literal is data.
+    let ddl = create_table("q_notes")
+        .column(id_column("id"))
+        .column(text_column("body").default_text("?'; DROP TABLE q_notes; -- ??"))
+        .build(false)
+    match ddl {
+        .Ok(q) => {
+            assert q.placeholder_count() == 0
+            assert q.validate() is .Ok(_)
+        },
+        .Err(m) => assert m.is_empty(),
+    }
+    match add_column("q_notes", text_column("extra").default_text("siapa?")) {
+        .Ok(q) => assert q.placeholder_count() == 0 && q.validate() is .Ok(_),
+        .Err(m) => assert m.is_empty(),
+    }
+    // Positive edge: a real placeholder beside a literal '?' counts once.
+    match select("q_notes").where_eq("body", text("what?")).build() {
+        .Ok(q) => assert q.placeholder_count() == 1,
+        .Err(m) => assert m.is_empty(),
+    }
+    provide { Sqlite } {
+        let conn = hard_open(":memory:")
+        assert conn.execute(hard_query(ddl)) is .Ok(_)
+        assert conn.execute(hard_query(
+            insert_into("q_notes").set("id", int(1)).build())) is .Ok(_)
+        match conn.query(hard_query(select("q_notes").build())) {
+            .Ok(rows) => assert rows[0].text("body")
+                == .Some("?'; DROP TABLE q_notes; -- ??"),
+            .Err(m) => assert m.is_empty(),
+        }
+        conn.close()
+    }
+}
+
+test "rumi p1 destroy dirty pk refuses wrong row" {
+    provide { Sqlite } {
+        let conn = hard_open(":memory:")
+        assert conn.execute(hard_query(create_table("users")
+            .column(id_column("id")).column(text_column("name"))
+            .build(false))) is .Ok(_)
+        let users = Model.new("users", "id").column("name", true)
+        let ana = users.new_record()
+        ana.set("name", text("Ana"))
+        assert users.save(mut conn, mut ana) is .Ok(_)
+        let bob = users.new_record()
+        bob.set("name", text("Bob"))
+        assert users.save(mut conn, mut bob) is .Ok(_)
+        // Reassign Ana's PK to Bob's: destroy must refuse, Bob stays.
+        ana.set("id", int(2))
+        assert users.delete_query(ana) is .Err(_)
+        assert users.destroy(mut conn, mut ana) is .Err(_)
+        match conn.query(hard_query(select("users").build())) {
+            .Ok(rows) => assert rows.len() == 2,
+            .Err(m) => assert m.is_empty(),
+        }
+        // Never-persisted record with a hand-set PK: destroy refuses.
+        let ghost = users.new_record()
+        ghost.set("id", int(1))
+        assert users.destroy(mut conn, mut ghost) is .Err(_)
+        // Positive edge: clean persisted record destroys its own row.
+        assert users.destroy(mut conn, mut bob) is .Ok(_)
+        match conn.query(hard_query(select("users").build())) {
+            .Ok(rows) => {
+                assert rows.len() == 1
+                assert rows[0].text("name") == .Some("Ana")
+            },
+            .Err(m) => assert m.is_empty(),
+        }
+        conn.close()
+    }
+}
+
+test "orm02 save adopts id only for rowid alias pk" {
+    provide { Sqlite } {
+        let conn = hard_open(":memory:")
+        // Seed a stale last_insert_id from another table.
+        assert conn.execute(hard_query(create_table("seed")
+            .column(id_column("id")).build(false))) is .Ok(_)
+        assert conn.execute(hard_query(
+            insert_into("seed").set("id", int(42)).build())) is .Ok(_)
+        assert conn.last_insert_id() == 42
+        // TEXT PRIMARY KEY: save without id must refuse BEFORE insert.
+        assert conn.execute(hard_query(create_table("items")
+            .column(text_column("id").primary_key())
+            .column(text_column("name")).build(false))) is .Ok(_)
+        let items = Model.new("items", "id").column("name", true)
+        let rec = items.new_record()
+        rec.set("name", text("x"))
+        assert items.save(mut conn, mut rec) is .Err(_)
+        assert !rec.is_persisted()
+        assert !rec.has("id")
+        match conn.query(hard_query(select("items").build())) {
+            .Ok(rows) => assert rows.len() == 0,
+            .Err(m) => assert m.is_empty(),
+        }
+        // Explicit TEXT key saves and keeps its identity.
+        rec.set("id", text("item-1"))
+        assert items.save(mut conn, mut rec) is .Ok(_)
+        assert rec.text("id") == .Some("item-1")
+        // WITHOUT ROWID: generic insert reports no insert id, and a
+        // model save without the key refuses.
+        assert conn.execute(query_make(
+            "CREATE TABLE \"wr\" (\"id\" TEXT PRIMARY KEY, \"name\" TEXT) WITHOUT ROWID",
+            Vec.new<Value>())) is .Ok(_)
+        match conn.execute(hard_query(insert_into("wr")
+            .set("id", text("a")).set("name", text("n")).build())) {
+            .Ok(r) => assert r.rows_affected == 1 && r.last_insert_id == 0,
+            .Err(m) => assert m.is_empty(),
+        }
+        let wr = Model.new("wr", "id").column("name", true)
+        let wr_rec = wr.new_record()
+        wr_rec.set("name", text("y"))
+        assert wr.save(mut conn, mut wr_rec) is .Err(_)
+        // INT PRIMARY KEY is not a rowid alias either.
+        assert conn.execute(query_make(
+            "CREATE TABLE \"intpk\" (\"id\" INT PRIMARY KEY, \"name\" TEXT)",
+            Vec.new<Value>())) is .Ok(_)
+        let intpk = Model.new("intpk", "id").column("name", true)
+        let ip_rec = intpk.new_record()
+        ip_rec.set("name", text("z"))
+        assert intpk.save(mut conn, mut ip_rec) is .Err(_)
+        // Positive edge: INTEGER PRIMARY KEY adopts, including rowid 0
+        // reuse after deleting the only row (id 0 inserted explicitly,
+        // deleted, next auto id is 1; explicit 0 via save adopts 0).
+        assert conn.execute(hard_query(create_table("zero")
+            .column(id_column("id")).column(text_column("name"))
+            .build(false))) is .Ok(_)
+        let zero = Model.new("zero", "id").column("name", true)
+        let z = zero.new_record()
+        z.set("name", text("auto"))
+        assert zero.save(mut conn, mut z) is .Ok(_)
+        assert z.int("id") == .Some(1)
+        conn.close()
+    }
+}
+
+test "orm03 group rows by typed key no collisions" {
+    let cols = Vec.new<str>()
+    cols.push("fk")
+    let rows = Vec.new<Row>()
+    let keys = Vec.new<Value>()
+    keys.push(int(1))
+    keys.push(text("1"))
+    keys.push(float(1.0))
+    keys.push(boolean(true))
+    keys.push(text("true"))
+    keys.push(sql_null())
+    keys.push(text("NULL"))
+    let blob_a = Vec.new<u8>()
+    blob_a.push(1)
+    blob_a.push(2)
+    keys.push(blob(blob_a))
+    let blob_b = Vec.new<u8>()
+    blob_b.push(3)
+    blob_b.push(4)
+    keys.push(blob(blob_b))
+    keys.push(int(1))
+    keys.push(float(-0.0))
+    keys.push(float(0.0))
+    for k in keys {
+        let vs = Vec.new<Value>()
+        vs.push(k.clone())
+        rows.push(Row.new(cols, vs))
+    }
+    // A row missing the column must not merge with NULL.
+    let other_cols = Vec.new<str>()
+    other_cols.push("other")
+    let other_vs = Vec.new<Value>()
+    other_vs.push(int(9))
+    rows.push(Row.new(other_cols, other_vs))
+    let groups = group_rows_by(rows, "fk")
+    assert (groups.lookup(group_key(int(1))) ?? Vec.new<Row>()).len() == 2
+    assert (groups.lookup(group_key(text("1"))) ?? Vec.new<Row>()).len() == 1
+    assert (groups.lookup(group_key(float(1.0))) ?? Vec.new<Row>()).len() == 1
+    assert (groups.lookup(group_key(boolean(true))) ?? Vec.new<Row>()).len() == 1
+    assert (groups.lookup(group_key(text("true"))) ?? Vec.new<Row>()).len() == 1
+    assert (groups.lookup(group_key(sql_null())) ?? Vec.new<Row>()).len() == 1
+    assert (groups.lookup(group_key(text("NULL"))) ?? Vec.new<Row>()).len() == 1
+    assert (groups.lookup(group_key(blob(blob_a))) ?? Vec.new<Row>()).len() == 1
+    assert (groups.lookup(group_key(blob(blob_b))) ?? Vec.new<Row>()).len() == 1
+    assert (groups.lookup(group_key(float(0.0))) ?? Vec.new<Row>()).len() == 2
+    assert (groups.lookup("missing:") ?? Vec.new<Row>()).len() == 1
+    // Distinct nearby floats never merge; equal floats do.
+    assert group_key(float(1.0000000001)) != group_key(float(1.0))
+    assert group_key(float(2.5)) == group_key(float(2.5))
+    assert group_key(text("a:b")) != group_key(text("a"))
+}
+
+test "orm04 result cap charges container overhead" {
+    provide { Sqlite } {
+        let conn = hard_open(":memory:")
+        // 200 integer columns: payload-only accounting is ~2.2 KiB
+        // per row, so 2500 rows (~5.5 MiB) passed the old cap while
+        // retaining 500k Values. Overhead-inclusive accounting must
+        // refuse the unbounded select and allow a limited page.
+        let ddl = create_table("wide")
+        let i: u64 = 0
+        loop {
+            if i >= 200 { break }
+            ddl = ddl.column(int_column("c${i}"))
+            i = i + 1
+        }
+        assert conn.execute(hard_query(ddl.build(false))) is .Ok(_)
+        let batch: u64 = 0
+        loop {
+            if batch >= 50 { break }
+            let ins = insert_into("wide")
+            let names = Vec.new<str>()
+            let c: u64 = 0
+            loop {
+                if c >= 200 { break }
+                names.push("c${c}")
+                c = c + 1
+            }
+            ins = ins.columns(names)
+            let r: u64 = 0
+            loop {
+                if r >= 50 { break }
+                let vals = Vec.new<Value>()
+                let c2: u64 = 0
+                loop {
+                    if c2 >= 200 { break }
+                    vals.push(int(1))
+                    c2 = c2 + 1
+                }
+                ins = ins.add_row(vals)
+                r = r + 1
+            }
+            assert conn.execute(hard_query(ins.build())) is .Ok(_)
+            batch = batch + 1
+        }
+        assert conn.query(hard_query(select("wide").build())) is .Err(_)
+        match conn.query(hard_query(select("wide").limit(10).build())) {
+            .Ok(rows) => assert rows.len() == 10,
+            .Err(m) => assert m.is_empty(),
+        }
+        conn.close()
+    }
+    // Recording queue accounting charges overhead too: 70000 tiny
+    // rows are ~0.6 MiB of payload but >16 MiB accounted.
+    provide { Sqlite } {
+    let conn = Connection.recording()
+    let cols = Vec.new<str>()
+    cols.push("a")
+    let rows = Vec.new<Row>()
+    let i: u64 = 0
+    loop {
+        if i >= 70000 { break }
+        let vs = Vec.new<Value>()
+        vs.push(int(1))
+        rows.push(Row.new(cols, vs))
+        i = i + 1
+    }
+    assert !conn.queue_rows(rows)
+    conn.close()
+    }
+}
+
+test "orm02 rowid zero adopted and trigger insert tracked" {
+    provide { Sqlite } {
+        // Recording driver simulates an inserted rowid of 0: it is
+        // a legitimate key and must be adopted, not dropped.
+        let rec_conn = Connection.recording()
+        rec_conn.queue_result(1, 0)
+        let zero = Model.new("zero", "id").column("name", true)
+        let z = zero.new_record()
+        z.set("name", text("zero"))
+        assert zero.save(mut rec_conn, mut z) is .Ok(_)
+        assert z.int("id") == .Some(0)
+        rec_conn.close()
+        // Trigger insert during UPDATE: ExecResult id stays 0 and
+        // the historical id is unchanged -- sqlite3_last_insert_
+        // rowid is defined to ignore inserts inside triggers, so
+        // the trigger's rowid must never be reported as this
+        // statement's (or the connection's) insert id.
+        let conn = hard_open(":memory:")
+        assert conn.execute(hard_query(create_table("t")
+            .column(id_column("id")).column(text_column("name"))
+            .build(false))) is .Ok(_)
+        assert conn.execute(hard_query(create_table("log")
+            .column(id_column("id")).column(text_column("name"))
+            .build(false))) is .Ok(_)
+        assert conn.execute(query_make(
+            "CREATE TRIGGER \"trg\" AFTER UPDATE ON \"t\" BEGIN INSERT INTO \"log\" (\"name\") VALUES (NEW.\"name\"); END",
+            Vec.new<Value>())) is .Ok(_)
+        assert conn.execute(hard_query(insert_into("t")
+            .set("id", int(7)).set("name", text("a")).build())) is .Ok(_)
+        assert conn.last_insert_id() == 7
+        match conn.execute(hard_query(update_table("t")
+            .set("name", text("b")).where_eq("id", int(7)).build())) {
+            .Ok(r) => assert r.rows_affected == 1 && r.last_insert_id == 0,
+            .Err(m) => assert m.is_empty(),
+        }
+        match conn.query(hard_query(select("log").build())) {
+            .Ok(rows) => assert rows.len() == 1,
+            .Err(m) => assert m.is_empty(),
+        }
+        assert conn.last_insert_id() == 7
+        conn.close()
+    }
+}

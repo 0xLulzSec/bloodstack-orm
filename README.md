@@ -69,7 +69,7 @@ are not insert columns.
 
 ## Install
 
-No release tag exists yet for this package (local development version 0.3.0), so there is no pinned `blood pkg add github:…@vX.Y.Z` install to copy today, and short names resolve only for Blood's first-party packages. Clone the repository next to your project and vendor it as a path dependency in `package.blood`. Because the driver uses FFI, the dependency needs FFI access granted:
+No release tag exists yet for this package (local development version 0.2.0), so there is no pinned `blood pkg add github:…@vX.Y.Z` install to copy today, and short names resolve only for Blood's first-party packages. Clone the repository next to your project and vendor it as a path dependency in `package.blood`. Because the driver uses FFI, the dependency needs FFI access granted:
 
 ```blood
 Dep { name: "bloodstack_orm", source: .Path { path: "../bloodstack-orm" }, caps: [], allow_ffi: true }
@@ -316,6 +316,9 @@ tags.detach_query(int(5), int(9))
 // Eager loading: one IN query for many parents, then group in memory.
 let eager = posts.eager_query_capped(user_ids)
 let groups = group_rows_by(rows, "user_id")   // Map<str, Vec<Row>>
+// Keys are type-tagged group_key(value) ("int:1" != "text:1:1" !=
+// "float:+0:4503599627370496"): look parents up by group_key(fk),
+// never by display form, which collides across types.
 ```
 
 ## Schema and migrations
@@ -443,7 +446,5 @@ and will be cited here with its SHA.
 
 ## License
 
-MIT (`SPDX-License-Identifier: MIT`; see [LICENSE](LICENSE) and
-[NOTICE](NOTICE)) for this package's own code; the MIT license does
-not cover `vendor/`. The vendored SQLite amalgamation in `vendor/`
+MIT — see `LICENSE`. The vendored SQLite amalgamation in `vendor/`
 is public domain; see `vendor/README.md`.

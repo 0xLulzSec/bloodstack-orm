@@ -539,6 +539,7 @@ test "eager query and grouping" {
     v3.push(int(2))
     rows.push(Row.new(cols, v3))
     let groups = group_rows_by(rows, "user_id")
-    assert (groups.lookup("1") ?? Vec.new<Row>()).len() == 2
-    assert (groups.lookup("2") ?? Vec.new<Row>()).len() == 1
+    assert (groups.lookup(group_key(int(1))) ?? Vec.new<Row>()).len() == 2
+    assert (groups.lookup(group_key(int(2))) ?? Vec.new<Row>()).len() == 1
+    assert groups.lookup("1") is .None
 }
