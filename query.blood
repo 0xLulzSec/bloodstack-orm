@@ -122,8 +122,13 @@ pub fn max_offset() -> u64 { 10000000 }
 pub fn max_page_size() -> u64 { 1000 }
 pub fn max_page() -> u64 { 100000 }
 pub fn max_in_values() -> u64 { 10000 }
+pub fn max_where_conditions() -> u64 { 1000 }
 pub fn max_columns() -> u64 { 2000 }
 pub fn max_result_rows() -> u64 { 100000 }
+// Total bytes retained for one result set (column names plus text/
+// blob payloads). Row/column/per-value caps alone still allowed
+// 100000 rows x 16 MiB; this is the memory bound that matters.
+pub fn max_result_bytes() -> u64 { 67108864 }
 
 // ---------- text validation ----------
 //
@@ -214,7 +219,9 @@ pub fn Value.validate(v: Value) -> Result<Value, str> {
             }
         },
         .Float(f) => {
-            let big: f64 = 1.0e308
+            // The exact f64 maximum: finite values above 1e308 are
+            // storable REALs and must not be refused as non-finite.
+            let big: f64 = 1.7976931348623157e308
             if f != f || f > big || f < -big {
                 return .Err("float parameter must be finite")
             }
@@ -513,6 +520,13 @@ priv struct Where {
     // Guarded clauses back UPDATE/DELETE, where the WHERE itself is
     // the only thing standing between the caller and every row.
     priv guarded: bool
+    // Guarded clauses only: true when the clause as written so far
+    // is selective enough to satisfy the UPDATE/DELETE WHERE
+    // requirement. A near-tautology fragment (IS NOT NULL, an OR
+    // branch of IS NOT <value>, NOT LIKE '') does not set it, and
+    // an OR near-tautology clears it; a later AND selective
+    // fragment sets it again because it re-restricts the clause.
+    priv guard_selective: bool
 }
 
 priv fn Where.new() -> Where {
@@ -522,6 +536,7 @@ priv fn Where.new() -> Where {
         params: Vec.new<Value>(),
         error: "",
         guarded: false,
+        guard_selective: false,
     }
 }
 
@@ -537,7 +552,7 @@ priv fn Where.fail(mut w: Where, msg: str) {
     if w.error.is_empty() { w.error = msg.clone() }
 }
 
-priv fn Where.push(mut w: Where, connector: str, fragment: str, vals: Vec<Value>) {
+priv fn Where.push(mut w: Where, connector: str, fragment: str, vals: Vec<Value>, selective: bool) {
     // A failed condition poisons the clause: nothing is added after
     // an error, so the rendered WHERE can never be looser than the
     // one the caller wrote.
@@ -550,23 +565,48 @@ priv fn Where.push(mut w: Where, connector: str, fragment: str, vals: Vec<Value>
         w.fail("first condition cannot use connector ${connector}")
         return
     }
+    if w.fragments.len() >= max_where_conditions() {
+        // Bounded like every other builder list: an unbounded
+        // condition chain is memory/CPU exhaustion (the OR
+        // parenthesization copies the growing clause), and the
+        // parameter/SQL caps only bite at build() time.
+        w.fail("where condition count exceeds ${max_where_conditions()}")
+        return
+    }
+    if connector == "OR" {
+        // (selective OR selective) stays selective; any OR branch
+        // that matches nearly every row poisons the whole clause
+        // until a later AND re-restricts it.
+        if !selective { w.guard_selective = false }
+    } else if selective {
+        w.guard_selective = true
+    }
     w.connectors.push(connector.clone())
     w.fragments.push(fragment.clone())
     for v in vals { w.params.push(v.clone()) }
 }
 
-// True when a LIKE pattern is one or more '%' and nothing else:
-// it matches every non-NULL value, empty string included. No
-// ESCAPE clause is ever emitted, so backslash is a literal here.
-priv fn like_pattern_matches_all_non_null(pattern: str) -> bool {
-    if pattern.is_empty() { return false }
+// True when a LIKE pattern is only '%'/'_' wildcards with at most
+// one '_' and at least one '%': "%" matches every non-NULL value,
+// and "_%"/"%_%" match every non-empty non-NULL value — exactly
+// the row set of NOT LIKE '' / != '', which the guard already
+// treats as a near-tautology. A bare "_" stays selective (it
+// matches one-character values only), as does any pattern with a
+// literal character. No ESCAPE clause is ever emitted, so
+// backslash is a literal here.
+priv fn like_pattern_near_tautology(pattern: str) -> bool {
+    let percents: u64 = 0
+    let underscores: u64 = 0
     let i: u64 = 0
     loop {
         if i >= pattern.len() { break }
-        if pattern.byte(i) != 37 { return false }
+        let b = pattern.byte(i)
+        if b == 37 { percents = percents + 1 }
+        else if b == 95 { underscores = underscores + 1 }
+        else { return false }
         i = i + 1
     }
-    true
+    percents >= 1 && underscores <= 1
 }
 
 priv fn Where.add_op(mut w: Where, connector: str, column: str, op: str, value: Value) {
@@ -578,7 +618,10 @@ priv fn Where.add_op(mut w: Where, connector: str, column: str, op: str, value: 
         return
     }
     if value is .Null && (op == "IS" || op == "IS NOT") {
-        w.push(connector, "${col} ${op} NULL", Vec.new<Value>())
+        // IS NOT NULL matches every non-NULL row: in a guarded
+        // clause it is a filter, but not by itself a selective
+        // WHERE (where_not_null("id") on a PK touches every row).
+        w.push(connector, "${col} ${op} NULL", Vec.new<Value>(), op == "IS")
         return
     }
     if value is .Null {
@@ -593,29 +636,25 @@ priv fn Where.add_op(mut w: Where, connector: str, column: str, op: str, value: 
         w.fail("LIKE pattern must be text")
         return
     }
-    // A pattern of nothing but '%' ("%", "%%", from an empty search
-    // term in "%${term}%") matches every non-NULL row: in a guarded
-    // UPDATE/DELETE it is the where_like form of the empty NOT IN
-    // tautology, and must not satisfy the WHERE requirement. This
-    // covers where_op("LIKE", ...) too, not only where_like().
-    // Patterns with '_' or a literal exclude some rows and stay
-    // legal; SELECT is unguarded and keeps raw LIKE semantics.
-    if w.guarded && op == "LIKE" {
-        match value {
-            .Text(pattern) => {
-                if like_pattern_matches_all_non_null(pattern) {
-                    w.fail("LIKE pattern of only '%' matches every non-NULL row; refusing it in UPDATE/DELETE, drop the condition and call allow_all_rows() to opt in explicitly")
-                    return
-                }
-            },
-            _ => {},
-        }
-    }
     let checked = value.validate()
     if checked is .Err(m) { w.fail(m); return }
     let vals = Vec.new<Value>()
     vals.push(value.clone())
-    w.push(connector, "${col} ${op} ?", vals)
+    // Near-tautologies are not selective in a guarded clause (they
+    // neither satisfy the UPDATE/DELETE WHERE requirement alone
+    // nor survive as an OR branch; a selective AND condition or
+    // allow_all_rows() still opts in): LIKE "%"/"_%" (the empty
+    // search-term forms), NOT LIKE '' and != '' / <> '' — the last
+    // three all match exactly the non-empty non-NULL rows. This
+    // covers where_op(...) too, not only where_like(). SELECT is
+    // unguarded and keeps raw semantics.
+    let selective = !match value {
+        .Text(pattern) => (op == "LIKE" && like_pattern_near_tautology(pattern))
+            || (op == "NOT LIKE" && pattern.is_empty())
+            || ((op == "!=" || op == "<>") && pattern.is_empty()),
+        _ => false,
+    }
+    w.push(connector, "${col} ${op} ?", vals, selective)
 }
 
 priv fn Where.add_eq(mut w: Where, connector: str, column: str, value: Value) {
@@ -633,14 +672,20 @@ priv fn Where.add_distinct(mut w: Where, connector: str, column: str, value: Val
     }
     let op = if negated { "IS NOT" } else { "IS" }
     if value is .Null {
-        w.push(connector, "${col} ${op} NULL", Vec.new<Value>())
+        // distinct_from(NULL) is IS NOT NULL: not selective alone.
+        w.push(connector, "${col} ${op} NULL", Vec.new<Value>(), !negated)
         return
     }
     let checked = value.validate()
     if checked is .Err(m) { w.fail(m); return }
     let vals = Vec.new<Value>()
     vals.push(value.clone())
-    w.push(connector, "${col} ${op} ?", vals)
+    // AND distinct_from(v) is a deliberate exclusion filter and
+    // stays selective; OR distinct_from(v) matches every row
+    // except v (NULLs included) and poisons a guarded clause:
+    // where_eq("id", 1).or_where_distinct_from("id", 1) is all rows.
+    let selective = !negated || connector == "AND"
+    w.push(connector, "${col} ${op} ?", vals, selective)
 }
 
 // "col != ?" alone drops NULL rows; this grouped form keeps them.
@@ -659,7 +704,7 @@ priv fn Where.add_ne_or_null(mut w: Where, connector: str, column: str, value: V
     if checked is .Err(m) { w.fail(m); return }
     let vals = Vec.new<Value>()
     vals.push(value.clone())
-    w.push(connector, "(${col} != ? OR ${col} IS NULL)", vals)
+    w.push(connector, "(${col} != ? OR ${col} IS NULL)", vals, connector == "AND")
 }
 
 priv fn Where.add_null(mut w: Where, connector: str, column: str, negated: bool) {
@@ -689,20 +734,16 @@ priv fn Where.add_in(mut w: Where, connector: str, column: str, values: Vec<Valu
         // IN () is a syntax error in SQLite; empty set matches nothing
         // (or everything, when negated) without binding any value.
         // The negated form is a tautology (NULL NOT IN () is true in
-        // SQLite), so in a guarded UPDATE/DELETE clause it must not
-        // satisfy the WHERE requirement: that would touch every row
-        // without allow_all_rows(). It also poisons an OR branch
-        // ((1 = 1 OR id = ?) matches all), so it is refused outright
-        // there; drop the condition and call allow_all_rows().
-        if negated && w.guarded {
-            w.fail("empty NOT IN matches every row; refusing it in UPDATE/DELETE, call allow_all_rows() to opt in explicitly")
-            return
-        }
-        w.push(connector, if negated { "1 = 1" } else { "1 = 0" }, Vec.new<Value>())
+        // SQLite), so in a guarded UPDATE/DELETE clause it is not
+        // selective: alone it cannot satisfy the WHERE requirement
+        // and as an OR branch it poisons the clause, until a
+        // selective AND condition or allow_all_rows() opts in.
+        // SELECT keeps the raw 1 = 1 form.
+        w.push(connector, if negated { "1 = 1" } else { "1 = 0" }, Vec.new<Value>(), !negated)
         return
     }
     let kw = if negated { "NOT IN" } else { "IN" }
-    w.push(connector, "${col} ${kw} (${placeholders(values.len())})", values)
+    w.push(connector, "${col} ${kw} (${placeholders(values.len())})", values, true)
 }
 
 priv fn Where.add_between(mut w: Where, connector: str, column: str, lo: Value, hi: Value) {
@@ -724,7 +765,7 @@ priv fn Where.add_between(mut w: Where, connector: str, column: str, lo: Value, 
     let vals = Vec.new<Value>()
     vals.push(lo.clone())
     vals.push(hi.clone())
-    w.push(connector, "${col} BETWEEN ? AND ?", vals)
+    w.push(connector, "${col} BETWEEN ? AND ?", vals, true)
 }
 
 priv fn Where.add_like(mut w: Where, connector: str, column: str, pattern: str) {
@@ -744,12 +785,10 @@ priv fn Where.add_like_literal(mut w: Where, connector: str, column: str, litera
         return
     }
     // An empty contains/starts/ends literal matches every
-    // non-NULL row: in a guarded UPDATE/DELETE that is the empty
-    // search-term version of the empty NOT IN tautology.
-    if w.guarded && mode != "exact" && literal.is_empty() {
-        w.fail("empty literal pattern matches every row; refusing it in UPDATE/DELETE, call allow_all_rows() to opt in explicitly")
-        return
-    }
+    // non-NULL row: in a guarded UPDATE/DELETE it is the empty
+    // search-term near-tautology, so it is not selective (a
+    // selective AND condition or allow_all_rows() still opts in).
+    let selective = !(mode != "exact" && literal.is_empty())
     let col = match quote_column_ref(column) { .Ok(c) => c, .Err(m) => { w.fail(m); return } }
     if column == "*" || column.ends_with(".*") {
         w.fail("invalid identifier: ${column}")
@@ -775,7 +814,7 @@ priv fn Where.add_like_literal(mut w: Where, connector: str, column: str, litera
     if checked is .Err(m) { w.fail(m); return }
     let vals = Vec.new<Value>()
     vals.push(.Text(pattern))
-    w.push(connector, "${col} GLOB ?", vals)
+    w.push(connector, "${col} GLOB ?", vals, selective)
 }
 
 // Raw fragments are deliberately not offered: every condition goes through
@@ -830,6 +869,13 @@ pub struct Select {
     priv limit_n: Option<u64>
     priv offset_n: Option<u64>
     priv error: str
+    // Internal exemption for the many_to_many eager shape, which
+    // must select related.* plus the pivot key (aliased to a
+    // reserved name). Public column()/column_as()/aggregate()
+    // refuse anything beside table.* because the star's result
+    // names are schema-dependent and can duplicate the explicit
+    // item's result name.
+    priv star_plus_aliased_ok: bool
 }
 
 pub fn select(table: str) -> Select {
@@ -851,6 +897,7 @@ pub fn select(table: str) -> Select {
         limit_n: .None,
         offset_n: .None,
         error: err,
+        star_plus_aliased_ok: false,
     }
 }
 
@@ -885,17 +932,18 @@ pub fn Select.column(move s: Select, name: str) -> Select {
         return s.fail("select * cannot be combined with other columns")
     }
     for existing in s.column_names.clone() {
-        if existing.ends_with(".*") {
-            let owner = existing[0..existing.len() - 2]
-            if !name.contains(".") || ident_equal_ci(name.split(".")[0], owner) {
-                return s.fail("select column ${name} overlaps ${existing}")
-            }
+        // table.* expands to schema-dependent result names, so an
+        // explicit column beside it can duplicate a result name
+        // even from another table (posts.* + users.name yields two
+        // "name" columns when posts has one). The builder cannot
+        // prove the names disjoint, so the combination is refused;
+        // name every column explicitly (column_as() disambiguates
+        // same-named columns across a join).
+        if existing.ends_with(".*") && !name.ends_with(".*") {
+            return s.fail("select column ${name} beside ${existing} can duplicate a result name; name columns explicitly")
         }
-        if name.ends_with(".*") {
-            let owner = name[0..name.len() - 2]
-            if !existing.contains(".") || ident_equal_ci(existing.split(".")[0], owner) {
-                return s.fail("select column ${name} overlaps ${existing}")
-            }
+        if name.ends_with(".*") && !existing.ends_with(".*") {
+            return s.fail("select column ${name} beside ${existing} can duplicate a result name; name columns explicitly")
         }
     }
     s.columns.push(name.clone())
@@ -909,6 +957,41 @@ pub fn Select.column(move s: Select, name: str) -> Select {
 
 pub fn Select.columns(move s: Select, names: Vec<str>) -> Select {
     for n in names { s = s.column(n) }
+    s
+}
+
+// Explicit column with a result alias, e.g.
+// column_as("users.id", "user_id") beside column("posts.id").
+// This is the supported way to select same-named columns across a
+// join; the alias is a single validated identifier, duplicate
+// result names (case variants included) are refused, and an alias
+// beside table.* is refused for the same schema-dependent reason
+// as aggregate() there (the alias can match a star column).
+pub fn Select.column_as(move s: Select, name: str, alias: str) -> Select {
+    if !valid_column_ref(name) || name == "*" || name.ends_with(".*") {
+        return s.fail("invalid identifier: ${name}")
+    }
+    if !valid_identifier(alias) { return s.fail("invalid identifier: ${alias}") }
+    if s.columns.len() >= max_columns() {
+        return s.fail("select list exceeds ${max_columns()} columns")
+    }
+    if name_seen_ci(s.column_names, alias) || name_seen_ci(s.result_names, alias) {
+        return s.fail("duplicate select column: ${alias}")
+    }
+    if name_seen(s.column_names, "*") {
+        return s.fail("select * cannot be combined with other columns")
+    }
+    if !s.star_plus_aliased_ok {
+        for existing in s.column_names.clone() {
+            if existing.ends_with(".*") {
+                return s.fail("select alias ${alias} beside ${existing} can duplicate a result name; name columns explicitly")
+            }
+        }
+    }
+    let col = match quote_column_ref(name) { .Ok(c) => c, .Err(m) => return s.fail(m) }
+    s.columns.push("${col} AS \"${alias}\"")
+    s.column_names.push(alias.clone())
+    s.result_names.push(alias.clone())
     s
 }
 
@@ -933,6 +1016,11 @@ pub fn Select.aggregate(move s: Select, func: str, column: str, alias: str) -> S
     }
     if name_seen(s.column_names, "*") {
         return s.fail("select * cannot be combined with other columns")
+    }
+    for existing in s.column_names.clone() {
+        if existing.ends_with(".*") {
+            return s.fail("aggregate alias ${alias} beside ${existing} can duplicate a result name; name columns explicitly")
+        }
     }
     let col = match quote_column_ref(column) { .Ok(c) => c, .Err(m) => return s.fail(m) }
     s.columns.push("${func}(${col}) AS \"${alias}\"")
@@ -1044,12 +1132,30 @@ pub fn Select.where_ends_with(move s: Select, column: str, literal: str) -> Sele
     s.wheres.add_like_literal("AND", column, literal, "ends"); s
 }
 
+// "users.id" and "id" name the same column in a single-table or
+// joined select; grouping/ordering by both is dead SQL at best
+// and a contradictory direction at worst. Two qualified refs to
+// different tables (users.id, posts.id) stay distinct.
+priv fn same_column_ref(a: str, b: str) -> bool {
+    if ident_equal_ci(a, b) { return true }
+    let pa = a.split(".")
+    let pb = b.split(".")
+    if pa.len() == 1 && pb.len() == 2 { return ident_equal_ci(pa[0], pb[1]) }
+    if pa.len() == 2 && pb.len() == 1 { return ident_equal_ci(pa[1], pb[0]) }
+    false
+}
+
+priv fn column_ref_seen(names: Vec<str>, name: str) -> bool {
+    for n in names { if same_column_ref(n, name) { return true } }
+    false
+}
+
 pub fn Select.group_by(move s: Select, column: str) -> Select {
     if !valid_column_ref(column) || column == "*" || column.ends_with(".*") {
         return s.fail("invalid identifier: ${column}")
     }
     if s.groups.len() >= 32 { return s.fail("group by count exceeds 32") }
-    if name_seen_ci(s.groups, column) {
+    if column_ref_seen(s.groups, column) {
         return s.fail("duplicate group by column: ${column}")
     }
     s.groups.push(column.clone())
@@ -1082,7 +1188,7 @@ pub fn Select.order_by(move s: Select, column: str, direction: str) -> Select {
     if s.orders.len() >= 32 { return s.fail("order by count exceeds 32") }
     // A second ordering on the same column (case variant included)
     // is dead SQL at best and a contradictory direction at worst.
-    if name_seen_ci(s.order_names, column) {
+    if column_ref_seen(s.order_names, column) {
         return s.fail("duplicate order by column: ${column}")
     }
     let col = match quote_column_ref(column) { .Ok(c) => c, .Err(m) => return s.fail(m) }
@@ -1142,7 +1248,7 @@ priv fn Select.column_sql(s: Select) -> Result<str, str> {
     if s.columns.is_empty() { return .Ok("*") }
     let out = Vec.new<str>()
     for c in s.columns {
-        // aggregate items were stored pre-quoted with a space; plain
+        // aggregate/column_as items were stored pre-quoted with a space; plain
         // identifiers are quoted here, fail-closed.
         if c.contains(" AS ") { out.push(c.clone()) }
         else {
@@ -1461,12 +1567,12 @@ pub fn Insert.build(s: Insert) -> Result<Query, str> {
     }
     sql.push(std.text.join(groups, ", "))
     for c in s.conflict_columns {
-        if !name_seen(s.columns, c) {
+        if !name_seen_ci(s.columns, c) {
             return .Err("conflict column ${c} is not an insert column")
         }
     }
     for c in s.update_columns {
-        if !name_seen(s.columns, c) {
+        if !name_seen_ci(s.columns, c) {
             return .Err("upsert update column ${c} is not an insert column")
         }
     }
@@ -1613,6 +1719,9 @@ pub fn Update.build(s: Update) -> Result<Query, str> {
     if s.wheres.is_empty() && !s.allow_all {
         return .Err("refusing UPDATE without WHERE; call allow_all_rows() to opt in")
     }
+    if !s.wheres.guard_selective && !s.allow_all {
+        return .Err("refusing UPDATE whose WHERE matches nearly every row (IS NOT NULL, LIKE '%'/'_%', NOT LIKE '', != '', empty NOT IN); add a selective condition or call allow_all_rows() to opt in")
+    }
     let table_q = quoted(s.table)
     if table_q is .Err(m) { return .Err(m.clone()) }
     let sets = Vec.new<str>()
@@ -1730,6 +1839,9 @@ pub fn Delete.build(s: Delete) -> Result<Query, str> {
     if !s.wheres.error.is_empty() { return .Err(s.wheres.error.clone()) }
     if s.wheres.is_empty() && !s.allow_all {
         return .Err("refusing DELETE without WHERE; call allow_all_rows() to opt in")
+    }
+    if !s.wheres.guard_selective && !s.allow_all {
+        return .Err("refusing DELETE whose WHERE matches nearly every row (IS NOT NULL, LIKE '%'/'_%', NOT LIKE '', != '', empty NOT IN); add a selective condition or call allow_all_rows() to opt in")
     }
     let table_q = quoted(s.table)
     if table_q is .Err(m) { return .Err(m.clone()) }

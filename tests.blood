@@ -497,17 +497,17 @@ test "model find and all through connection" {
 
 test "relations has many belongs to has one" {
     let posts = has_many("users", "posts", "user_id", "id")
-    assert sql_of(posts.query_for(int(42))) == "SELECT * FROM \"posts\" WHERE \"user_id\" = ? LIMIT ?"
+    assert sql_of(posts.query_for_capped(int(42))) == "SELECT * FROM \"posts\" WHERE \"user_id\" = ? LIMIT ?"
     let author = belongs_to("posts", "users", "user_id", "id")
-    assert sql_of(author.query_for(int(42))) == "SELECT * FROM \"users\" WHERE \"id\" = ? LIMIT ?"
+    assert sql_of(author.query_for_capped(int(42))) == "SELECT * FROM \"users\" WHERE \"id\" = ? LIMIT ?"
     let profile = has_one("users", "profiles", "user_id", "id")
-    assert sql_of(profile.query_for(int(42))).ends_with("LIMIT ?")
-    assert has_many("users; DROP", "posts", "user_id", "id").query_for(int(1)) is .Err(_)
+    assert sql_of(profile.query_for_capped(int(42))).ends_with("LIMIT ?")
+    assert has_many("users; DROP", "posts", "user_id", "id").query_for_capped(int(1)) is .Err(_)
 }
 
 test "relation many to many attach detach" {
     let tags = many_to_many("posts", "tags", "post_tags", "post_id", "tag_id", "id")
-    let q = tags.query_for(int(5))
+    let q = tags.query_for_capped(int(5))
     assert sql_of(q) == "SELECT \"tags\".* FROM \"tags\" INNER JOIN \"post_tags\" ON \"post_tags\".\"tag_id\" = \"tags\".\"id\" WHERE \"post_tags\".\"post_id\" = ? LIMIT ?"
     assert sql_of(tags.attach_query(int(5), int(9))) == "INSERT INTO \"post_tags\" (\"post_id\", \"tag_id\") VALUES (?, ?)"
     assert sql_of(tags.detach_query(int(5), int(9))) == "DELETE FROM \"post_tags\" WHERE \"post_id\" = ? AND \"tag_id\" = ?"
@@ -520,7 +520,7 @@ test "eager query and grouping" {
     let keys = Vec.new<Value>()
     keys.push(int(1))
     keys.push(int(2))
-    let q = posts.eager_query(keys)
+    let q = posts.eager_query_capped(keys)
     assert sql_of(q) == "SELECT * FROM \"posts\" WHERE \"user_id\" IN (?, ?) LIMIT ?"
     let cols = Vec.new<str>()
     cols.push("id")

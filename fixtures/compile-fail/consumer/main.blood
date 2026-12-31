@@ -31,3 +31,12 @@ fn clone_connection(mut conn: bloodstack_orm.Connection) {
 fn write_private_field(mut conn: bloodstack_orm.Connection) {
     conn.db = 0
 }
+
+fn reach_record_query(m: bloodstack_orm.Migration) {
+    // Forging an applied-migration record is package-private.
+    let _ = bloodstack_orm.Migrator.record_query(m)
+}
+
+fn reach_remove_query(m: bloodstack_orm.Migration) {
+    let _ = bloodstack_orm.Migrator.remove_query(m)
+}

@@ -23,6 +23,8 @@ pub struct Column {
     priv reference_column: str
     priv on_delete_action: str
     priv error: str
+    priv default_set: bool
+    priv reference_set: bool
 }
 
 priv fn column_of(name: str, kind: str) -> Column {
@@ -39,6 +41,8 @@ priv fn column_of(name: str, kind: str) -> Column {
         reference_column: "",
         on_delete_action: "",
         error: err,
+        default_set: false,
+        reference_set: false,
     }
 }
 
@@ -64,22 +68,38 @@ pub fn Column.autoincrement(move c: Column) -> Column { c.autoincrement_flag = t
 pub fn Column.not_null(move c: Column) -> Column { c.not_null_flag = true; c }
 pub fn Column.unique(move c: Column) -> Column { c.unique_flag = true; c }
 
+// A default / reference is set exactly once, like having_count,
+// limit and conflict handling: a second call is a builder error,
+// never a silent replacement of the first choice.
+priv fn Column.claim_default(move c: Column) -> Column {
+    if c.default_set {
+        return c.fail("column default is already set; a second call would silently replace it")
+    }
+    c.default_set = true
+    c
+}
+
 pub fn Column.default_int(move c: Column, n: i64) -> Column {
-    c.default_sql = " DEFAULT ${n}"
+    c = c.claim_default()
+    if c.default_sql.is_empty() { c.default_sql = " DEFAULT ${n}" }
     c
 }
 
 pub fn Column.default_float(move c: Column, f: f64) -> Column {
-    let big: f64 = 1.0e308
+    let big: f64 = 1.7976931348623157e308
     if f != f || f > big || f < -big {
         return c.fail("float default must be finite")
     }
-    c.default_sql = " DEFAULT ${f}"
+    c = c.claim_default()
+    if c.default_sql.is_empty() { c.default_sql = " DEFAULT ${f}" }
     c
 }
 
 pub fn Column.default_bool(move c: Column, b: bool) -> Column {
-    c.default_sql = if b { " DEFAULT 1" } else { " DEFAULT 0" }
+    c = c.claim_default()
+    if c.default_sql.is_empty() {
+        c.default_sql = if b { " DEFAULT 1" } else { " DEFAULT 0" }
+    }
     c
 }
 
@@ -90,12 +110,16 @@ pub fn Column.default_text(move c: Column, s: str) -> Column {
     if !valid_text(s) {
         return c.fail("text default contains a NUL byte or invalid UTF-8")
     }
-    c.default_sql = " DEFAULT '${s.replace("'", "''")}'"
+    c = c.claim_default()
+    if c.default_sql.is_empty() {
+        c.default_sql = " DEFAULT '${s.replace("'", "''")}'"
+    }
     c
 }
 
 pub fn Column.default_current_timestamp(move c: Column) -> Column {
-    c.default_sql = " DEFAULT CURRENT_TIMESTAMP"
+    c = c.claim_default()
+    if c.default_sql.is_empty() { c.default_sql = " DEFAULT CURRENT_TIMESTAMP" }
     c
 }
 
@@ -107,11 +131,15 @@ pub fn valid_referential_action(action: str) -> bool {
 }
 
 pub fn Column.references(move c: Column, table: str, column: str, on_delete: str) -> Column {
+    if c.reference_set {
+        return c.fail("column reference is already set; a second call would silently replace it")
+    }
     if !valid_identifier(table) { return c.fail("invalid identifier: ${table}") }
     if !valid_identifier(column) { return c.fail("invalid identifier: ${column}") }
     if !on_delete.is_empty() && !valid_referential_action(on_delete) {
         return c.fail("invalid referential action: ${on_delete}")
     }
+    c.reference_set = true
     c.reference_table = table.clone()
     c.reference_column = column.clone()
     c.on_delete_action = on_delete.clone()
@@ -120,6 +148,16 @@ pub fn Column.references(move c: Column, table: str, column: str, on_delete: str
 
 pub fn Column.sql(c: Column) -> Result<str, str> {
     if !c.error.is_empty() { return .Err(c.error.clone()) }
+    // ON DELETE SET NULL against a NOT NULL column can only fail
+    // at parent-delete time; SET DEFAULT with no default (or a
+    // NOT NULL column) writes NULL the same way. Refuse the
+    // combination here, whichever call order built it.
+    if c.not_null_flag && c.on_delete_action == "SET NULL" {
+        return .Err("column ${c.name} is NOT NULL but its foreign key is ON DELETE SET NULL")
+    }
+    if c.on_delete_action == "SET DEFAULT" && !c.default_set && c.not_null_flag {
+        return .Err("column ${c.name} is NOT NULL but ON DELETE SET DEFAULT would write NULL (no default set)")
+    }
     let out = "\"${c.name}\" ${c.kind}".clone()
     if c.primary_key_flag { out.push(" PRIMARY KEY") }
     if c.autoincrement_flag {
@@ -144,12 +182,13 @@ pub struct Table {
     priv name: str
     priv columns: Vec<Column>
     priv foreign_keys: Vec<str>
+    priv foreign_key_columns: Vec<str>
     priv error: str
 }
 
 pub fn create_table(name: str) -> Table {
     let err = if valid_identifier(name) { "" } else { "invalid identifier: ${name}" }
-    Table { name: name.clone(), columns: Vec.new<Column>(), foreign_keys: Vec.new<str>(), error: err }
+    Table { name: name.clone(), columns: Vec.new<Column>(), foreign_keys: Vec.new<str>(), foreign_key_columns: Vec.new<str>(), error: err }
 }
 
 priv fn Table.fail(move t: Table, msg: str) -> Table {
@@ -177,15 +216,48 @@ pub fn Table.foreign_key(move t: Table, column: str, ref_table: str, ref_column:
     if !on_delete.is_empty() && !valid_referential_action(on_delete) {
         return t.fail("invalid referential action: ${on_delete}")
     }
+    if name_seen_ci(t.foreign_key_columns, column) {
+        return t.fail("duplicate foreign key for column: ${column}")
+    }
     let fk = "FOREIGN KEY (\"${column}\") REFERENCES \"${ref_table}\" (\"${ref_column}\")".clone()
     if !on_delete.is_empty() { fk.push(" ON DELETE ${on_delete}") }
     t.foreign_keys.push(fk)
+    t.foreign_key_columns.push(column.clone())
     t
 }
 
 pub fn Table.build(t: Table, if_not_exists: bool) -> Result<Query, str> {
     if !t.error.is_empty() { return .Err(t.error.clone()) }
     if t.columns.is_empty() { return .Err("table ${t.name} has no columns") }
+    // A foreign key on a column the table does not declare is a
+    // builder error here, not a CREATE TABLE failure at run time.
+    // Checked at build so column()/foreign_key() order is free.
+    for fk_column in t.foreign_key_columns {
+        let declared = false
+        for c in t.columns {
+            if ident_equal_ci(c.name, fk_column) {
+                declared = true
+                // A column-level REFERENCES plus a table-level
+                // FOREIGN KEY on the same column is two FKs with
+                // possibly contradictory ON DELETE actions.
+                if c.reference_set {
+                    return .Err("column ${fk_column} has both a column reference and a table foreign key; declare one")
+                }
+            }
+        }
+        if !declared {
+            return .Err("foreign key column ${fk_column} is not a column of table ${t.name}")
+        }
+    }
+    // SQLite refuses a second PRIMARY KEY at CREATE time; refuse
+    // it in the builder instead of emitting dead DDL.
+    let primary_keys: u64 = 0
+    for c in t.columns {
+        if c.primary_key_flag { primary_keys = primary_keys + 1 }
+    }
+    if primary_keys > 1 {
+        return .Err("table ${t.name} has ${primary_keys} primary key columns; SQLite allows one")
+    }
     let parts = Vec.new<str>()
     for c in t.columns {
         let rendered = c.sql()
@@ -233,6 +305,28 @@ pub fn drop_index(name: str, if_exists: bool) -> Result<Query, str> {
 
 pub fn add_column(table: str, column: Column) -> Result<Query, str> {
     if !valid_identifier(table) { return .Err("invalid identifier: ${table}") }
+    // SQLite ADD COLUMN cannot add a PRIMARY KEY / UNIQUE column,
+    // a non-constant default, or (with FK enforcement on) a
+    // REFERENCES column whose default is non-NULL — the last
+    // would seed every existing row with a possibly-orphan key.
+    // A NOT NULL column needs a non-NULL default for existing
+    // rows. All of these built fine and failed (or orphaned) at
+    // run time; refuse them in the builder.
+    if column.primary_key_flag || column.autoincrement_flag {
+        return .Err("add_column cannot add a primary key column")
+    }
+    if column.unique_flag {
+        return .Err("add_column cannot add a UNIQUE column; add the column, then create_index")
+    }
+    if column.default_sql == " DEFAULT CURRENT_TIMESTAMP" {
+        return .Err("add_column cannot use a CURRENT_TIMESTAMP default; use a constant default")
+    }
+    if column.reference_set && column.default_set {
+        return .Err("add_column with REFERENCES must default to NULL; a non-NULL default can orphan existing rows")
+    }
+    if column.not_null_flag && !column.default_set {
+        return .Err("add_column NOT NULL needs a constant default for existing rows")
+    }
     let rendered = column.sql()
     if rendered is .Err(m) { return .Err(m.clone()) }
     query_make("ALTER TABLE \"${table}\" ADD COLUMN ${ok_or_empty(rendered)}", Vec.new<Value>()).validate()
@@ -437,11 +531,25 @@ pub fn Migration.checksum(m: Migration) -> str {
 
 pub struct Migrator {
     priv migrations: Vec<Migration>
+    priv error: str
 }
 
-pub fn Migrator.new() -> Migrator { Migrator { migrations: Vec.new<Migration>() } }
+pub fn Migrator.new() -> Migrator {
+    Migrator { migrations: Vec.new<Migration>(), error: "" }
+}
 
 pub fn Migrator.add(move m: Migrator, migration: Migration) -> Migrator {
+    // Cap at push time like every other builder list: the
+    // 10000-definition check in checked_definitions() only bites
+    // after an unbounded Vec has already been built. The excess
+    // migration is refused and the error surfaces on any run —
+    // never silently dropped.
+    if m.migrations.len() >= 10000 {
+        if m.error.is_empty() {
+            m.error = "migration count exceeds 10000"
+        }
+        return m
+    }
     m.migrations.push(migration.clone())
     m
 }
@@ -467,7 +575,11 @@ pub fn Migrator.applied_query() -> Result<Query, str> {
         Vec.new<Value>()))
 }
 
-pub fn Migrator.record_query(migration: Migration) -> Result<Query, str> {
+// Package-private: recording/removing an applied row without
+// running the migration is exactly the checksum-drift forgery the
+// migrator exists to refuse, so no public API offers it. apply()
+// and rollback_last() are the only paths that touch these rows.
+priv fn Migrator.record_query(migration: Migration) -> Result<Query, str> {
     if !migration.error.is_empty() { return .Err(migration.error.clone()) }
     insert_into("schema_migrations")
         .set("version", int(migration.version))
@@ -476,7 +588,7 @@ pub fn Migrator.record_query(migration: Migration) -> Result<Query, str> {
         .build()
 }
 
-pub fn Migrator.remove_query(migration: Migration) -> Result<Query, str> {
+priv fn Migrator.remove_query(migration: Migration) -> Result<Query, str> {
     delete_from("schema_migrations").where_eq("version", int(migration.version)).build()
 }
 
@@ -510,6 +622,7 @@ priv fn version_applied(applied: Vec<i64>, version: i64) -> bool {
 // well-formed with at least one up query, no duplicate versions.
 // Returns the definitions in version order.
 priv fn Migrator.checked_definitions(m: Migrator, require_up: bool) -> Result<Vec<Migration>, str> {
+    if !m.error.is_empty() { return .Err(m.error.clone()) }
     if m.migrations.len() > 10000 {
         return .Err("migration count ${m.migrations.len()} exceeds 10000")
     }

@@ -387,14 +387,20 @@ priv fn sqlite_run(db: u64, q: Query, collect: bool) -> Result<SqliteOutcome, st
     }
     let rows = Vec.new<Row>()
     let failure = ""
+    let stepped: u64 = 0
+    let result_bytes: u64 = 0
     loop {
         let step_rc = Sqlite.step(stmt)
         if step_rc == rc_row() {
+            stepped = stepped + 1
+            // The row cap applies to drained results too (execute()
+            // on a SELECT/RETURNING): stepping an unbounded result
+            // to discard it is the same exhaustion, minus retention.
+            if stepped > max_result_rows() {
+                failure = "result row count exceeds ${max_result_rows()}; add a limit"
+                break
+            }
             if collect {
-                if rows.len() >= max_result_rows() {
-                    failure = "result row count exceeds ${max_result_rows()}; add a limit"
-                    break
-                }
                 let count = Sqlite.column_count(stmt)
                 if count < 0 || count.to_u64() > max_columns() {
                     failure = "result column count exceeds ${max_columns()}"
@@ -410,10 +416,21 @@ priv fn sqlite_run(db: u64, q: Query, collect: bool) -> Result<SqliteOutcome, st
                         failure = "column name contains a NUL byte or invalid UTF-8"
                         break
                     }
+                    result_bytes = result_bytes + (name ?? "").len()
                     columns.push(name ?? "")
                     let value = column_value(stmt, i)
                     if value is .Err(m) {
                         failure = m.clone()
+                        break
+                    }
+                    match value {
+                        .Ok(.Text(t)) => { result_bytes = result_bytes + t.len() },
+                        .Ok(.Blob(xs)) => { result_bytes = result_bytes + xs.len() },
+                        .Ok(_) => { result_bytes = result_bytes + 8 },
+                        .Err(_) => {},
+                    }
+                    if result_bytes > max_result_bytes() {
+                        failure = "result size exceeds ${max_result_bytes()} bytes; add a limit or select fewer columns"
                         break
                     }
                     values.push(match value { .Ok(v) => v.clone(), .Err(_) => .Null })

@@ -6,9 +6,13 @@ that executes against a real database file.
 
 Blood's standard library has no SQLite driver, so the driver in
 `sqlite.blood` binds the SQLite C API directly through FFI. The
-library is the official SQLite amalgamation **pinned at 3.50.4** in
-`vendor/` (public domain; SHA-256 of both files recorded in
-`vendor/README.md`) and compiled into your program by the package
+library is the official SQLite amalgamation **pinned at 3.55.0** in
+`vendor/` (public domain; see `vendor/README.md` for the source
+archive hash, `vendor/verify.sh` for verification, and
+`vendor/sbom.cdx.json` for the SBOM). 3.55.0 is outside the
+WAL-reset corruption range (<= 3.51.2; fixed in 3.51.3, backported
+to 3.50.7), which matters because every open requests
+`journal_mode = WAL`. It is compiled into your program by the package
 manifest. No system libsqlite3 is linked, so every machine runs the
 same SQLite version; `sqlite_version()` reports it at runtime and a
 test asserts it equals the pin.
@@ -42,8 +46,10 @@ in select lists, `WHERE`/`GROUP BY`/`ORDER BY` and join sides may use the
 `table.column` form, so a dotted table name cannot reach into another
 attached database. Operators, sort directions, aggregate functions, join
 kinds and referential actions are allow-listed. Updates and deletes
-refuse to build without a `WHERE` clause unless you explicitly call
-`allow_all_rows()`.
+refuse to build without a selective `WHERE` clause — near-tautologies
+(`where_not_null` alone, `LIKE '%'`/`'_%'`, `NOT LIKE ''`, `!= ''`, an
+empty `NOT IN`, an empty contains literal) do not satisfy the guard —
+unless you explicitly call `allow_all_rows()`.
 
 Parameters are validated at build time and again at execution time:
 placeholder and parameter counts must agree (the driver also checks the
@@ -60,15 +66,10 @@ are not insert columns.
 
 ## Install
 
-```bash
-blood pkg add bloodstack_orm
-```
-
-Or vendor the package and add it as a path dependency in `package.blood`.
-Because the driver uses FFI, the dependency needs FFI access granted:
+No release tag exists yet for this package (local development version 0.2.0), so there is no pinned `blood pkg add github:…@vX.Y.Z` install to copy today, and short names resolve only for Blood's first-party packages. Clone the repository next to your project and vendor it as a path dependency in `package.blood`. Because the driver uses FFI, the dependency needs FFI access granted:
 
 ```blood
-Dep { name: "bloodstack_orm", source: .Git { url: "https://github.com/0xLulzSec/bloodstack-orm.git", tag: "v0.2.0" }, caps: [], allow_ffi: true }
+Dep { name: "bloodstack_orm", source: .Path { path: "../bloodstack-orm" }, caps: [], allow_ffi: true }
 ```
 
 ## Execution
@@ -198,13 +199,13 @@ let author = belongs_to("posts", "users", "user_id", "id")
 let profile = has_one("users", "profiles", "user_id", "id")
 let tags   = many_to_many("posts", "tags", "post_tags", "post_id", "tag_id", "id")
 
-posts.query_for(int(42))        // SELECT * FROM "posts" WHERE "user_id" = ?
-tags.query_for(int(5))          // join through the pivot table
+posts.query_for_capped(int(42)) // SELECT * FROM "posts" WHERE "user_id" = ? LIMIT ?
+tags.query_for_capped(int(5))   // join through the pivot table, capped
 tags.attach_query(int(5), int(9))
 tags.detach_query(int(5), int(9))
 
 // Eager loading: one IN query for many parents, then group in memory.
-let eager = posts.eager_query(user_ids)
+let eager = posts.eager_query_capped(user_ids)
 let groups = group_rows_by(rows, "user_id")   // Map<str, Vec<Row>>
 ```
 
@@ -289,8 +290,12 @@ rollback, transactions with savepoints against actual database files in
 count and type validation, NUL and invalid UTF-8 rejection, strict
 identifiers, migration checksum and lock behaviour, and the history and
 pagination bounds, plus deterministic identifier fuzz and
-limit/offset/identifier budget caps in `fuzz_tests.blood` (60 tests
-in total across the suite).
+limit/offset/identifier budget caps in `fuzz_tests.blood`. The test
+count is deliberately not pinned in this README: there is no public
+CI run to cite yet, and a pinned number goes stale within hours.
+`blood test --list` in this repo is the current declared suite; the
+first public CI run on a tagged commit becomes the official count
+and will be cited here with its SHA.
 
 ## Limits
 
@@ -312,7 +317,8 @@ in total across the suite).
   `clear_history` inspect it; indexes address the retained window.
 - Result and input sizes are capped so memory stays bounded: `limit`
   1..10000, `offset` at most 10000000, `paginate` page 1..100000 and
-  page size 1..1000, `IN` lists at most 10000 values, at most 2000
+  page size 1..1000, `IN` lists at most 10000 values, at most 1000
+  `WHERE` conditions, at most 2000
   columns, 100000 result rows, 1000 queries per transaction batch and
   10000 migrations. `Model.all` and relation queries apply the 10000
   row cap; use `all_limited` or `paginate` for explicit paging.

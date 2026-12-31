@@ -8,6 +8,11 @@ namespace orm_compile_pass_consumer
 fn helper(mut conn: bloodstack_orm.Connection) -> Result<u64, str>
     needs { bloodstack_orm.SqliteLive }
 {
+    let _aliased = bloodstack_orm.select("posts").column("posts.id")
+        .column_as("users.id", "user_id")
+        .join("users", "users.id", "posts.user_id").build()
+    let _capped = bloodstack_orm.has_many("users", "posts", "user_id", "id")
+        .query_for_capped(bloodstack_orm.int(1))
     let q = bloodstack_orm.select("users").count_query()
     match q {
         .Err(m) => .Err(m),

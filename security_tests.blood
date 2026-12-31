@@ -95,7 +95,7 @@ test "parameter type validation" {
     let users = Model.new("users", "id").column("name", true)
     assert users.find_query(sql_null()) is .Err(_)
     let posts = has_many("users", "posts", "user_id", "id")
-    assert posts.query_for(sql_null()) is .Err(_)
+    assert posts.query_for_capped(sql_null()) is .Err(_)
     let tags = many_to_many("posts", "tags", "post_tags", "post_id", "tag_id", "id")
     assert tags.attach_query(sql_null(), int(1)) is .Err(_)
     assert tags.detach_query(int(1), sql_null()) is .Err(_)
@@ -275,8 +275,13 @@ test "recording driver validates queued rows" {
         vs.push(int(1))
         let rows = Vec.new<Row>()
         rows.push(Row.new(cols, vs))
-        conn.queue_rows(rows)
-        assert conn.query(sec_query(select("users").build())) is .Err(_)
+        // Validation happens at queue time now: the malformed batch
+        // is refused, not retained until a query consumes it.
+        assert !conn.queue_rows(rows)
+        match conn.query(sec_query(select("users").build())) {
+            .Ok(xs) => assert xs.is_empty(),
+            .Err(m) => assert m.is_empty(),
+        }
         conn.close()
     }
 }

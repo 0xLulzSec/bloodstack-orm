@@ -5,6 +5,56 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
+### Changed (differential r4 hardening, breaking)
+
+- UPDATE/DELETE guard near-tautologies unified: `LIKE '_%'`/`'%_%'`
+  and `!= ''`/`<> ''` (exactly the `NOT LIKE ''` row set) no longer
+  satisfy the guard alone. Conversely `LIKE '%'`, an empty contains
+  literal and an empty `NOT IN` are now non-selective instead of
+  hard errors, so a selective `AND` condition or `allow_all_rows()`
+  opts in as their messages always claimed.
+- Bounds: `WHERE` condition chains cap at 1000
+  (`max_where_conditions()`); `Migrator.add` refuses the 10001st
+  definition at add time instead of after building an unbounded list.
+- Finite floats up to the f64 maximum are accepted as parameters
+  and column defaults (values above 1e308 were refused as
+  non-finite).
+- Schema builder refuses DDL SQLite cannot run or that can orphan
+  rows: two primary-key columns, `add_column` with a primary key /
+  `UNIQUE` / `CURRENT_TIMESTAMP` default / `NOT NULL` without a
+  default / `REFERENCES` with a non-NULL default, a column with
+  both a column-level reference and a table-level foreign key, and
+  `ON DELETE SET NULL` / `SET DEFAULT` (NULL) on a `NOT NULL` column.
+
+### Changed (differential r3 hardening, breaking)
+
+- `Relation.query_for` / `eager_query` renamed to
+  `query_for_capped` / `eager_query_capped`: the row cap is explicit
+  at the call site; `load()` / `load_eager()` remain the checked
+  paths that refuse silent truncation. many_to_many eager rows now
+  carry the pivot key as `__bloodstack_pivot_fk` (group by that
+  name) instead of the bare pivot column name.
+- New `Select.column_as(name, alias)` for same-named columns across
+  a join. Explicit, aliased and aggregate items beside `table.*`
+  are now refused (the star's result names are schema-dependent
+  and can duplicate the explicit item's name).
+- UPDATE/DELETE guard is selectivity-aware: `where_not_null` alone,
+  `or_where_distinct_from` / `or_where_ne_or_null` poisoning a
+  clause, and `NOT LIKE ''` no longer satisfy it; add a selective
+  condition or call `allow_all_rows()`.
+- `Migrator.record_query` / `remove_query` are package-private:
+  forging an applied-migration record is no longer a public API.
+- Column defaults/references are one-time; table foreign keys must
+  name a declared column and cannot repeat a column.
+- Bounds: result sets cap at 64 MiB total payload
+  (`max_result_bytes()`), drained results cap at
+  `max_result_rows()`, retained history caps at 4 MiB of SQL
+  (`max_history_bytes()`), and recording-driver queues validate at
+  queue time with pending row/byte caps and drop consumed entries.
+  `Model.find` errors on duplicate primary-key matches;
+  `foreign_key_check` errors instead of panicking on a malformed
+  pragma row.
+
 ### Changed (wave-3 hardening)
 
 - `count_query`/`exists_query` wrap the whole select as a subquery:

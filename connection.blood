@@ -151,6 +151,10 @@ pub fn Connection.history_sql(c: Connection, index: u64) -> Option<str> {
 // of the window; indexes address the retained window, oldest first.
 pub fn max_history() -> u64 { 1000 }
 pub fn max_history_page() -> u64 { 100 }
+// Retained-history byte budget: 1000 entries of up to 1 MiB SQL
+// each would retain ~1 GiB on a long-lived connection. Oldest
+// entries drop first until both caps hold.
+pub fn max_history_bytes() -> u64 { 4194304 }
 
 pub fn Connection.history_dropped(c: Connection) -> u64 { c.history_dropped }
 
@@ -187,7 +191,12 @@ priv fn Connection.record(mut c: Connection, q: Query) {
     let redacted_params = Vec.new<Value>()
     for _v in q.params { redacted_params.push(.Null) }
     let q = query_make(q.sql.clone(), redacted_params)
-    if c.history.len() >= max_history() {
+    loop {
+        if c.history.is_empty() { break }
+        let total: u64 = 0
+        for h in c.history { total = total + h.sql.len() }
+        if c.history.len() < max_history()
+            && total + q.sql.len() <= max_history_bytes() { break }
         let i: u64 = 0
         loop {
             if i + 1 >= c.history.len() { break }
@@ -204,16 +213,80 @@ priv fn Connection.record(mut c: Connection, q: Query) {
 // execute()/query() returns this. On a real sqlite connection these
 // hooks refuse (return false, change nothing) — a test hook must
 // never sabotage or fake a production connection.
+// Drop the consumed prefix of a recording queue. Without this the
+// vectors only ever grew: queue/consume cycles retained every
+// result and row (values included) for the connection's lifetime.
+priv fn Connection.compact_queues(mut c: Connection) {
+    if c.result_pos > 0 {
+        let kept = Vec.new<ExecResult>()
+        let i = c.result_pos
+        loop {
+            if i >= c.queued_results.len() { break }
+            kept.push(c.queued_results[i].clone())
+            i = i + 1
+        }
+        c.queued_results = kept
+        c.result_pos = 0
+    }
+    if c.rows_pos > 0 {
+        let kept = Vec.new<Vec<Row>>()
+        let i = c.rows_pos
+        loop {
+            if i >= c.queued_rows.len() { break }
+            kept.push(c.queued_rows[i].clone())
+            i = i + 1
+        }
+        c.queued_rows = kept
+        c.rows_pos = 0
+    }
+}
+
 pub fn Connection.queue_result(mut c: Connection, rows_affected: u64, last_insert_id: i64) -> bool {
     if c.driver != "recording" { return false }
-    if c.queued_results.len() - c.result_pos >= 1000 { return false }
+    c.compact_queues()
+    if c.queued_results.len() >= 1000 { return false }
     c.queued_results.push(ExecResult.new(rows_affected, last_insert_id))
     true
 }
 
+// Pending recording rows are bounded in batches, total rows and
+// total payload bytes, and validated at queue time: an oversized
+// or malformed batch is refused here (false), not retained until
+// a later query() happens to consume it.
+pub fn max_queued_rows() -> u64 { 100000 }
+pub fn max_queued_bytes() -> u64 { 16777216 }
+
+priv fn queued_rows_bytes(rows: Vec<Row>) -> u64 {
+    let total: u64 = 0
+    for row in rows {
+        for name in row.columns { total = total + name.len() }
+        for value in row.values {
+            match value {
+                .Text(t) => { total = total + t.len() },
+                .Blob(xs) => { total = total + xs.len() },
+                _ => { total = total + 8 },
+            }
+        }
+    }
+    total
+}
+
 pub fn Connection.queue_rows(mut c: Connection, rows: Vec<Row>) -> bool {
     if c.driver != "recording" { return false }
-    if c.queued_rows.len() - c.rows_pos >= 1000 { return false }
+    c.compact_queues()
+    if c.queued_rows.len() >= 1000 { return false }
+    if rows.len() > max_result_rows() { return false }
+    for row in rows {
+        if row.validate() is .Err(_) { return false }
+    }
+    let pending_rows: u64 = 0
+    let pending_bytes: u64 = 0
+    for batch in c.queued_rows {
+        pending_rows = pending_rows + batch.len()
+        pending_bytes = pending_bytes + queued_rows_bytes(batch)
+    }
+    if pending_rows + rows.len() > max_queued_rows() { return false }
+    if pending_bytes + queued_rows_bytes(rows) > max_queued_bytes() { return false }
     c.queued_rows.push(rows.clone())
     true
 }
@@ -304,6 +377,7 @@ pub fn Connection.execute(mut c: Connection, q: Query) -> Result<ExecResult, str
         let r = c.queued_results[c.result_pos].clone()
         c.result_pos = c.result_pos + 1
         c.last_insert_id = r.last_insert_id
+        c.compact_queues()
         return .Ok(r)
     }
     .Ok(ExecResult.new(1, c.last_insert_id))
@@ -336,6 +410,7 @@ pub fn Connection.query(mut c: Connection, q: Query) -> Result<Vec<Row>, str> ne
     if c.rows_pos < c.queued_rows.len() {
         let rows = c.queued_rows[c.rows_pos].clone()
         c.rows_pos = c.rows_pos + 1
+        c.compact_queues()
         if rows.len() > max_result_rows() {
             return .Err("result row count ${rows.len()} exceeds ${max_result_rows()}")
         }
@@ -497,6 +572,9 @@ pub fn Connection.foreign_key_check(mut c: Connection) -> Result<Vec<str>, str> 
         .Ok(xs) => {
             let out = Vec.new<str>()
             for row in xs {
+                if row.values.len() < 2 {
+                    return .Err("foreign_key_check returned a malformed row")
+                }
                 let table = match row.values[0] { .Text(v) => v.clone(), _ => "?" }
                 let rowid = match row.values[1].as_int() { .Some(v) => v, .None => -1 }
                 out.push("${table}:${rowid}")

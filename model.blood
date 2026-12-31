@@ -287,13 +287,22 @@ pub fn Model.delete_query(m: Model, r: Record) -> Result<Query, str> {
 // ---------- model execution ----------
 
 pub fn Model.find(m: Model, mut conn: Connection, id: Value) -> Result<Option<Record>, str> needs { Sqlite } {
-    let q = m.find_query(id)
+    if id is .Null { return .Err("primary key value must not be NULL") }
+    // Probe one row past the expected single match: a table whose
+    // "primary key" column carries duplicates (no PK constraint in
+    // the actual schema) must error, not return an arbitrary row
+    // the caller will then update/delete by.
+    let q = m.base_select().where_eq(m.primary_key, id).limit(2).build()
     if q is .Err(msg) { return .Err(msg.clone()) }
-    let row = conn.query_one(ok_query(q))
-    match row {
+    let rows = conn.query(ok_query(q))
+    match rows {
         .Err(msg) => .Err(msg),
-        .Ok(.None) => .Ok(.None),
-        .Ok(.Some(found)) => .Ok(.Some(m.hydrate(found))),
+        .Ok(xs) => {
+            if xs.len() > 1 {
+                return .Err("find on ${m.table} matched ${xs.len()} rows for one ${m.primary_key}; the primary key does not identify a row")
+            }
+            if xs.is_empty() { .Ok(.None) } else { .Ok(.Some(m.hydrate(xs[0].clone()))) }
+        },
     }
 }
 
@@ -541,19 +550,20 @@ priv fn Relation.cap(r: Relation) -> u64 {
     if r.kind == "has_one" || r.kind == "belongs_to" { 1 } else { max_limit() }
 }
 
-// Query for the related rows of one record. `key` is the record's
-// local_key value (has_many/has_one/many_to_many) or its foreign_key
-// value (belongs_to). Always bound as a parameter. The query is
-// capped (max_limit(), or 1 for has_one/belongs_to): executing it
-// directly cannot distinguish a full cap from truncation, so
-// prefer load(), which probes one row past the cap and errors
+// Capped query for the related rows of one record. `key` is the
+// record's local_key value (has_many/has_one/many_to_many) or its
+// foreign_key value (belongs_to). Always bound as a parameter.
+// The cap is in the name on purpose: the query is capped
+// (max_limit(), or 1 for has_one/belongs_to) and executing it
+// directly cannot distinguish a full cap from truncation.
+// Prefer load(), which probes one row past the cap and errors
 // instead of silently returning a prefix.
-pub fn Relation.query_for(r: Relation, key: Value) -> Result<Query, str> {
+pub fn Relation.query_for_capped(r: Relation, key: Value) -> Result<Query, str> {
     r.base_select_for(key).limit(r.cap()).build()
 }
 
 // Load the related rows of one record, refusing silent truncation
-// past the cap (see query_for). For has_one/belongs_to a second
+// past the cap (see query_for_capped). For has_one/belongs_to a second
 // matching row is an error, not an arbitrary first row.
 pub fn Relation.load(r: Relation, mut conn: Connection, key: Value) -> Result<Vec<Row>, str> needs { Sqlite } {
     let cap = r.cap()
@@ -584,9 +594,16 @@ priv fn Relation.base_eager_select(r: Relation, keys: Vec<Value>) -> Select {
         return select(r.to_table).where_in(r.local_key, keys)
     }
     if r.kind == "many_to_many" {
-        return select(r.to_table)
+        // related.* plus the pivot key: the key is aliased to the
+        // reserved __bloodstack_pivot_fk so it cannot duplicate a
+        // related column of the same name (group eager rows by
+        // that name). This internal shape is the one exemption to
+        // the public table.*-beside-explicit refusal.
+        let q = select(r.to_table)
+        q.star_plus_aliased_ok = true
+        return q
             .column("${r.to_table}.*")
-            .column("${r.pivot_table}.${r.pivot_foreign_key}")
+            .column_as("${r.pivot_table}.${r.pivot_foreign_key}", "__bloodstack_pivot_fk")
             .join(r.pivot_table, "${r.pivot_table}.${r.pivot_related_key}", "${r.to_table}.${r.local_key}")
             .where_in("${r.pivot_table}.${r.pivot_foreign_key}", keys)
     }
@@ -595,17 +612,19 @@ priv fn Relation.base_eager_select(r: Relation, keys: Vec<Value>) -> Select {
     q
 }
 
-// Eager loading: one query for many parents (WHERE fk IN (?, ?, ...))
-// instead of one query per parent. Pair with group_rows_by(). The
-// cap is max_limit() across ALL parents combined, so executing
-// this directly can silently drop whole parents' children; prefer
+// Capped eager loading: one query for many parents (WHERE fk IN
+// (?, ?, ...)) instead of one query per parent. Pair with
+// group_rows_by() (many_to_many rows group by the reserved
+// __bloodstack_pivot_fk alias). The cap is max_limit() across ALL
+// parents combined and is in the name on purpose: executing this
+// directly can silently drop whole parents' children; prefer
 // load_eager(), which probes past the cap and errors.
-pub fn Relation.eager_query(r: Relation, keys: Vec<Value>) -> Result<Query, str> {
+pub fn Relation.eager_query_capped(r: Relation, keys: Vec<Value>) -> Result<Query, str> {
     r.base_eager_select(keys).limit(max_limit()).build()
 }
 
 // Load eager rows for many parents, refusing silent truncation
-// past the combined max_limit() cap (see eager_query).
+// past the combined max_limit() cap (see eager_query_capped).
 pub fn Relation.load_eager(r: Relation, mut conn: Connection, keys: Vec<Value>) -> Result<Vec<Row>, str> needs { Sqlite } {
     let first = r.base_eager_select(keys.clone()).limit(max_limit()).build()
     if first is .Err(msg) { return .Err(msg.clone()) }
