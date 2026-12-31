@@ -288,7 +288,9 @@ rollback, transactions with savepoints against actual database files in
 `/tmp`), and negative tests in `security_tests.blood` covering parameter
 count and type validation, NUL and invalid UTF-8 rejection, strict
 identifiers, migration checksum and lock behaviour, and the history and
-pagination bounds.
+pagination bounds, plus deterministic identifier fuzz and
+limit/offset/identifier budget caps in `fuzz_tests.blood` (60 tests
+in total across the suite).
 
 ## Limits
 
