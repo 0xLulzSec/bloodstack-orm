@@ -69,7 +69,7 @@ are not insert columns.
 
 ## Install
 
-No release tag exists yet for this package (local development version 0.2.0), so there is no pinned `blood pkg add github:…@vX.Y.Z` install to copy today, and short names resolve only for Blood's first-party packages. Clone the repository next to your project and vendor it as a path dependency in `package.blood`. Because the driver uses FFI, the dependency needs FFI access granted:
+No release tag exists yet for this package (local development version 0.3.0), so there is no pinned `blood pkg add github:…@vX.Y.Z` install to copy today, and short names resolve only for Blood's first-party packages. Clone the repository next to your project and vendor it as a path dependency in `package.blood`. Because the driver uses FFI, the dependency needs FFI access granted:
 
 ```blood
 Dep { name: "bloodstack_orm", source: .Path { path: "../bloodstack-orm" }, caps: [], allow_ffi: true }
@@ -443,5 +443,7 @@ and will be cited here with its SHA.
 
 ## License
 
-MIT — see `LICENSE`. The vendored SQLite amalgamation in `vendor/`
+MIT (`SPDX-License-Identifier: MIT`; see [LICENSE](LICENSE) and
+[NOTICE](NOTICE)) for this package's own code; the MIT license does
+not cover `vendor/`. The vendored SQLite amalgamation in `vendor/`
 is public domain; see `vendor/README.md`.

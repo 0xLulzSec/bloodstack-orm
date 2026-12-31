@@ -1,0 +1,25 @@
+bloodstack-orm (bloodstack_orm)
+Copyright (c) 2026 Bloodstack contributors
+
+SPDX-License-Identifier: MIT
+License text: see LICENSE in this repository. The MIT license covers
+this package's own code only; it does not cover `vendor/`.
+
+Third-party dependencies: none declared in package.blood (deps: []).
+
+Vendored third-party code:
+
+- SQLite 3.55.0 (official amalgamation, 2026-12-07), public domain as
+  stated by upstream and in `vendor/sbom.cdx.json` (CycloneDX license
+  "Public Domain"). Files: `vendor/sqlite3.h`, `vendor/sqlite3.c`
+  (thin wrapper), and `vendor/sqlite3-part1.inc` .. `sqlite3-part5.inc`
+  (mechanical line-boundary split of the upstream amalgamation
+  `sqlite3.c`, not project code; added split-boundary lines are marked
+  `bloodstack-orm split boundary`). Upstream notice at the top of
+  `sqlite3.h` / `sqlite3-part1.inc` is retained; vendored files carry
+  no MIT header.
+  Source: https://sqlite.org/2026/sqlite-amalgamation-3550000.zip
+  SHA-256 of the zip:
+  c3408626159420e3096ff78825648787eb92e3e1250ecbae1ea096cfeb1fd782
+  SQLITE_SOURCE_ID: 2026-12-07 14:18:39 c63252be05c68d554991a6c822b67595ea358916c16f2c27d1c611000e56a985
+  Pin and hashes: see `vendor/README.md` and `vendor/sbom.cdx.json`.

@@ -1,7 +1,7 @@
 /// SQLite ORM for Blood: query builder, model layer, schema builder, migrations, relations, and transactions, with bound parameters only.
 Package {
     name: "bloodstack_orm"
-    version: "0.2.0"
+    version: "0.3.0"
     caps: []
     ffi: Ffi {
         // Exact symbol list, no wildcard: adding an FFI call must

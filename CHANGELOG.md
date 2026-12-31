@@ -5,6 +5,8 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
+## [0.3.0] - 2027-01-01
+
 - Audit fixes: `Query.placeholder_count` ignores `?` inside
   string literals/quoted identifiers/comments (so
   `default_text("what?")` validates); literal LIKE/GLOB patterns
@@ -199,7 +201,10 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   history pages capped at 100.
 - Negative tests for each bound in `security_tests.blood`.
 
+- Tested with Blood 0.0.28.
+
 ## [0.2.0] - Unreleased
+
 
 ### Added
 
@@ -215,7 +220,9 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   rollback, and transactions with savepoints against actual database
   files.
 
+
 ## [0.1.0] - 2026-12-31
+
 
 ### Added
 
