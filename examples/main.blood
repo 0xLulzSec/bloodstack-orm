@@ -1,8 +1,11 @@
 namespace bloodstack_orm
 
 // Demo: real SQLite database file, migration, model save + find.
-// Run with `blood run` from the package root. The database lands in
-// /tmp so the checkout stays clean; delete it to start over.
+// Run from this directory: `cd examples && blood run` from the
+// package root (equivalently `blood run` inside examples/). The
+// package root itself is the library (caps: [], no entry) and is
+// not runnable. The database lands in /tmp so the checkout stays
+// clean; delete /tmp/bloodstack-orm-demo.db* to start over.
 
 pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     provide { bloodstack_orm.SqliteLive } {

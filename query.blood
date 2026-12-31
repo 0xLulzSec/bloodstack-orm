@@ -391,12 +391,58 @@ priv fn query_make(sql: str, params: Vec<Value>) -> Query {
 pub fn Query.sql(q: Query) -> str { q.sql.clone() }
 pub fn Query.params(q: Query) -> Vec<Value> { q.params.clone() }
 
+// Count bind placeholders: "?" outside string literals, quoted
+// identifiers and comments. A "?" inside a literal is data, not
+// a placeholder -- Column.default_text("what?") renders
+// DEFAULT 'what?' and must validate with zero params. SQLite
+// quoting: '...' ('' escapes), "..." ("" escapes), `...`
+// (`` escapes), [...] (no escape), -- line and /* */ comments.
 pub fn Query.placeholder_count(q: Query) -> u64 {
     let n: u64 = 0
     let i: u64 = 0
+    let quote: u8 = 0
+    let bracket = false
     loop {
         if i >= q.sql.len() { break }
-        if q.sql.byte(i) == 63 { n = n + 1 }
+        let b = q.sql.byte(i)
+        if quote != 0 {
+            if b == quote {
+                if i + 1 < q.sql.len() && q.sql.byte(i + 1) == quote {
+                    i = i + 2
+                    continue
+                }
+                quote = 0
+            }
+            i = i + 1
+            continue
+        }
+        if bracket {
+            if b == 93 { bracket = false }
+            i = i + 1
+            continue
+        }
+        if b == 39 || b == 34 || b == 96 { quote = b; i = i + 1; continue }
+        if b == 91 { bracket = true; i = i + 1; continue }
+        if b == 45 && i + 1 < q.sql.len() && q.sql.byte(i + 1) == 45 {
+            loop {
+                if i >= q.sql.len() || q.sql.byte(i) == 10 { break }
+                i = i + 1
+            }
+            continue
+        }
+        if b == 47 && i + 1 < q.sql.len() && q.sql.byte(i + 1) == 42 {
+            i = i + 2
+            loop {
+                if i + 1 >= q.sql.len() { i = q.sql.len(); break }
+                if q.sql.byte(i) == 42 && q.sql.byte(i + 1) == 47 {
+                    i = i + 2
+                    break
+                }
+                i = i + 1
+            }
+            continue
+        }
+        if b == 63 { n = n + 1 }
         i = i + 1
     }
     n
@@ -794,18 +840,23 @@ priv fn Where.add_like_literal(mut w: Where, connector: str, column: str, litera
         w.fail("invalid identifier: ${column}")
         return
     }
-    let escaped = ""
+    // Bytes accumulator: slicing literal[i..i+1] would split a
+    // multi-byte UTF-8 scalar (e.g. "caf\u{e9}") and panic.
+    let escaped_buf = std.bytes.Bytes.new()
     let i: u64 = 0
     loop {
         if i >= literal.len() { break }
         let b = literal.byte(i)
-        if b == 42 { escaped.push("[*]") }
-        else if b == 63 { escaped.push("[?]") }
-        else if b == 91 { escaped.push("[[]") }
-        else if b == 93 { escaped.push("[]]") }
-        else { escaped.push(literal[i..i + 1]) }
+        if b == 42 || b == 63 || b == 91 || b == 93 {
+            escaped_buf.push_byte(91)
+            escaped_buf.push_byte(b)
+            escaped_buf.push_byte(93)
+        } else {
+            escaped_buf.push_byte(b)
+        }
         i = i + 1
     }
+    let escaped = escaped_buf.to_str() ?? ""
     let pattern = if mode == "contains" { "*${escaped}*" }
         else if mode == "starts" { "${escaped}*" }
         else if mode == "ends" { "*${escaped}" }

@@ -347,12 +347,19 @@ pub fn Model.all_limited(m: Model, mut conn: Connection, limit: u64) -> Result<V
 // driver's last insert id becomes the record's primary key (when the
 // record did not already carry one).
 pub fn Model.save_at(m: Model, mut conn: Connection, mut r: Record, now: str) -> Result<ExecResult, str> needs { Sqlite } {
+    // Stamp timestamps on a working copy and build/execute from
+    // it. Mutating r before the SQL runs left created_at/
+    // updated_at (and dirty flags) changed on a record whose
+    // save then failed -- a retry would preserve a created_at
+    // for a row that was never inserted. r is updated only
+    // after exactly one row has been written.
+    let work = r.clone()
     if m.timestamps && !now.is_empty() {
         let created_key = m.timestamp_key("created_at")
-        if !r.persisted && !r.has(created_key) { r.set(created_key, text(now)) }
-        r.set(m.timestamp_key("updated_at"), text(now))
+        if !work.persisted && !work.has(created_key) { work.set(created_key, text(now)) }
+        work.set(m.timestamp_key("updated_at"), text(now))
     }
-    let q = if r.persisted { m.update_query(r) } else { m.insert_query(r) }
+    let q = if work.persisted { m.update_query(work) } else { m.insert_query(work) }
     if q is .Err(msg) { return .Err(msg.clone()) }
     let was_persisted = r.persisted
     let result = conn.execute(ok_query(q))
@@ -365,6 +372,8 @@ pub fn Model.save_at(m: Model, mut conn: Connection, mut r: Record, now: str) ->
             let verb = if was_persisted { "update" } else { "insert" }
             return .Err("${verb} of ${m.table} record affected ${res.rows_affected} rows, expected 1; the row may have been changed or deleted concurrently")
         }
+        // Success: adopt the stamped values, then the insert id.
+        r.values = work.values.clone()
         if !was_persisted && (!r.has(m.primary_key) || r.get(m.primary_key).is_null()) {
             if res.last_insert_id != 0 {
                 r.values.insert(m.primary_key.clone(), .Int(res.last_insert_id))

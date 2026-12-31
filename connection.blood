@@ -366,10 +366,16 @@ pub fn Connection.execute(mut c: Connection, q: Query) -> Result<ExecResult, str
         match ran {
             .Err(m) => return .Err(m),
             .Ok(outcome) => {
+                // ExecResult.last_insert_id is THIS statement's
+                // id: 0 for UPDATE/DELETE/SELECT/DDL and for a
+                // 0-row INSERT, never a stale id from an earlier
+                // insert. Connection.last_insert_id() remains
+                // the historical last-inserted id.
                 if outcome.insert_id_valid {
                     c.last_insert_id = outcome.last_insert_id
+                    return .Ok(ExecResult.new(outcome.rows_affected, outcome.last_insert_id))
                 }
-                return .Ok(ExecResult.new(outcome.rows_affected, c.last_insert_id))
+                return .Ok(ExecResult.new(outcome.rows_affected, 0))
             },
         }
     }
@@ -380,7 +386,9 @@ pub fn Connection.execute(mut c: Connection, q: Query) -> Result<ExecResult, str
         c.compact_queues()
         return .Ok(r)
     }
-    .Ok(ExecResult.new(1, c.last_insert_id))
+    // Recording driver with nothing queued: no insert happened,
+    // so no insert id -- never leak a stale one.
+    .Ok(ExecResult.new(1, 0))
 }
 
 pub fn Connection.query(mut c: Connection, q: Query) -> Result<Vec<Row>, str> needs { Sqlite } {

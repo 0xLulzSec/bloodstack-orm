@@ -5,6 +5,14 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
+- Audit fixes: `Query.placeholder_count` ignores `?` inside
+  string literals/quoted identifiers/comments (so
+  `default_text("what?")` validates); literal LIKE/GLOB patterns
+  with multi-byte UTF-8 no longer panic; `ExecResult.last_insert_id`
+  is 0 for UPDATE/DELETE and 0-row INSERT instead of a stale id;
+  `Model.save_at` stamps timestamps on a working copy, so a
+  failed save leaves the record unmutated.
+
 ### Changed (differential r4 hardening, breaking)
 
 - UPDATE/DELETE guard near-tautologies unified: `LIKE '_%'`/`'%_%'`

@@ -30,9 +30,12 @@ let q = select("users").where_eq("name", text("x'; DROP TABLE users; --")).build
 ```
 
 There is no raw-SQL escape hatch. `Query` is opaque: its fields and its
-constructor are private to this package, and the `Sqlite` service methods
-are private too (the service itself is public only so a program root can
-`provide { Sqlite }`). Builders in this package are the only source of
+constructor are private to this package, and the `Sqlite` FFI service
+is private too: no consumer may name it, provide it, or call it. The
+only wiring a consumer uses is the public layer, provided once at the
+program root as `provide { bloodstack_orm.SqliteLive }` (helper
+functions name `bloodstack_orm.SqliteLive` in `needs`). Builders in
+this package are the only source of
 `Query` values, and every builder emits parameterized SQL. Schema shapes
 the builders cannot express (composite keys, check constraints, triggers,
 views) are out of scope rather than a reason to reopen that door.
@@ -72,31 +75,137 @@ No release tag exists yet for this package (local development version 0.2.0), so
 Dep { name: "bloodstack_orm", source: .Path { path: "../bloodstack-orm" }, caps: [], allow_ffi: true }
 ```
 
+Path dependencies must be workspace members: put a `workspace.blood`
+at the common ancestor of your project and the clone, declaring both
+(a bare `../bloodstack-orm` path dependency without it is refused by the
+toolchain):
+
+```blood
+Workspace {
+    members: ["app", "bloodstack-orm"]
+    toolchain: "0.0.28"
+}
+```
+
+That is, `app/` (your project; replace `app` with its directory name)
+sits next to `bloodstack-orm/` under that ancestor, and the `Dep` above goes in
+`app/package.blood`. If your layout differs, adjust the member names
+and the `Dep` path together so both still resolve to workspace members.
+
+That `caps: []` on the `Dep` is the dependency's grant, and the
+library package itself also declares `caps: []` — it asks for no
+capabilities of its own. Your program is a different package and
+declares what *it* uses. A consumer that prints and opens a database
+file declares `caps: [.Stdio, .Fs]` in its own manifest (`.Fs` is for
+the database file; drop it only if you open `":memory:"` and touch
+no files), with `allow_ffi: true` on the dependency above as the
+explicit FFI trust grant. The full consumer manifest for the snippet
+below is:
+
+```blood
+Package {
+    name: "app"
+    version: "0.1.0"
+    entry: "app.main"
+    caps: [.Stdio, .Fs]
+    deps: [
+        Dep { name: "bloodstack_orm", source: .Path { path: "../bloodstack-orm" }, caps: [], allow_ffi: true }
+    ]
+}
+```
+
 ## Execution
 
 Open a database file (created when absent) or `":memory:"`, provide
-the `Sqlite` service once at the program root, and execute. Running
-SQL carries `needs { Sqlite }`; building queries, schemas and records
-is effect-free.
+the public `bloodstack_orm.SqliteLive` layer once at the program
+root, and execute. Inside this package, execution functions carry
+`needs { Sqlite }` against the private service; consumer code never
+names that service — helpers that run SQL declare
+`needs { bloodstack_orm.SqliteLive }` instead. Building queries,
+schemas and records is effect-free. The snippet below is a complete
+consumer `main.blood` (namespace `app`, every ORM name qualified);
+inside this package's own example the `bloodstack_orm.` prefix is
+dropped, which is why `examples/main.blood` reads shorter.
 
+<!-- ci-smoke:consumer-main:start -->
 ```blood
+namespace app
+
 pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    provide { Sqlite } {
-        let conn = match Connection.open("app.db") {
-            .Ok(c) => c,
-            .Err(msg) => return,
+    provide { bloodstack_orm.SqliteLive } {
+        let conn = match bloodstack_orm.Connection.open("app.db") {
+            .Ok(c) => move c,
+            .Err(msg) => {
+                std.sys.Stdio.write_out("open failed: ${msg}\n")?
+                return
+            },
         }
-        let insert_q = insert_into("users").set("name", text("Ana")).build()
-        if insert_q is .Ok(q) {
-            let inserted = conn.execute(q)   // Result<ExecResult, str>
+        defer bloodstack_orm.Connection.close(move conn)
+
+        let create_q = bloodstack_orm.create_table("users")
+            .column(bloodstack_orm.id_column("id").autoincrement())
+            .column(bloodstack_orm.text_column("name").not_null())
+            .build(true)
+        match create_q {
+            .Ok(q) => {
+                let made = conn.execute(q)
+                if made is .Err(msg) {
+                    std.sys.Stdio.write_out("create failed: ${msg}\n")?
+                    return
+                }
+            },
+            .Err(msg) => {
+                std.sys.Stdio.write_out("schema failed: ${msg}\n")?
+                return
+            },
         }
-        let select_q = select("users").build()
-        if select_q is .Ok(q) {
-            let rows = conn.query(q)         // Result<Vec<Row>, str>
+
+        // Keep reruns against the same app.db idempotent.
+        let cleared = bloodstack_orm.delete_from("users")
+            .where_eq("name", bloodstack_orm.text("Ana")).build()
+        if cleared is .Ok(q) { let _ = conn.execute(q) }
+
+        let insert_q = bloodstack_orm.insert_into("users")
+            .set("name", bloodstack_orm.text("Ana")).build()
+        match insert_q {
+            .Ok(q) => {
+                let inserted = conn.execute(q)
+                if inserted is .Err(msg) {
+                    std.sys.Stdio.write_out("insert failed: ${msg}\n")?
+                    return
+                }
+            },
+            .Err(msg) => {
+                std.sys.Stdio.write_out("insert failed to build: ${msg}\n")?
+                return
+            },
         }
-        conn.close()
+
+        let select_q = bloodstack_orm.select("users").build()
+        match select_q {
+            .Ok(q) => {
+                let rows = conn.query(q)
+                match rows {
+                    .Ok(found) =>
+                        std.sys.Stdio.write_out("users in database: ${found.len()}\n")?,
+                    .Err(msg) =>
+                        std.sys.Stdio.write_out("query failed: ${msg}\n")?,
+                }
+            },
+            .Err(msg) => {
+                std.sys.Stdio.write_out("select failed to build: ${msg}\n")?
+                return
+            },
+        }
     }
 }
+```
+<!-- ci-smoke:consumer-main:end -->
+
+Run in a fresh directory, that program prints exactly:
+
+```text
+users in database: 1
 ```
 
 Every open applies `PRAGMA foreign_keys = ON`,
@@ -279,8 +388,14 @@ conn.run_in_transaction(batch)   // BEGIN, all queries, COMMIT;
 
 ## Example and tests
 
-`blood run` in `examples/` executes the example program in
-`examples/main.blood`: it opens a real database file in `/tmp`, creates
+The runnable example is `examples/main.blood`, declared by
+`examples/package.blood` (entry `bloodstack_orm.main`, consumer caps
+`[.Stdio, .Fs]`, path dependency on `..` with `caps: []` and
+`allow_ffi: true`). There is no runnable program at the package
+root: the root manifest is the library (`caps: []`, no entry), so
+run the example from the package root with `cd examples && blood run`
+(equivalently `blood run` inside `examples/`). It opens a real
+database file in `/tmp`, creates
 the table, saves a model record and reads it back. `blood test` runs
 the suite: builder and parameterization tests, real-driver tests in
 `sqlite_tests.blood` (CRUD, blob/float/null/boolean round-trips,

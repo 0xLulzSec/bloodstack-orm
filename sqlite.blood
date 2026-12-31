@@ -463,8 +463,12 @@ priv fn sqlite_run(db: u64, q: Query, collect: bool) -> Result<SqliteOutcome, st
     .Ok(SqliteOutcome {
         rows: rows,
         rows_affected: if is_dml && changed > 0 { changed.to_u64() } else { 0 },
-        last_insert_id: if is_insert { Sqlite.last_rowid(db) } else { 0 },
-        insert_id_valid: is_insert,
+        // A 0-row INSERT (INSERT ... SELECT matching nothing,
+        // INSERT OR IGNORE skipped) did not insert: last_rowid
+        // still names an earlier row and must not be reported
+        // as this statement's id.
+        last_insert_id: if is_insert && changed > 0 { Sqlite.last_rowid(db) } else { 0 },
+        insert_id_valid: is_insert && changed > 0,
     })
 }
 

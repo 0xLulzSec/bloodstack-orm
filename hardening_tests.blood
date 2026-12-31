@@ -1434,3 +1434,73 @@ test "diff r4 finite float bound and schema differentials" {
         conn.close()
     }
 }
+
+test "audit placeholder literal utf8 like stale id save mutation" {
+    // "?" inside a string literal is data, not a placeholder.
+    let ddl = create_table("notes_q")
+        .column(id_column("id"))
+        .column(text_column("body").default_text("what? o'clock ??"))
+        .build(false)
+    assert ddl is .Ok(_)
+    match ddl {
+        .Ok(q) => {
+            assert q.placeholder_count() == 0
+            assert q.validate() is .Ok(_)
+        },
+        .Err(_) => assert false,
+    }
+    // Multi-byte UTF-8 literal pattern (was mid-scalar slicing).
+    match select("notes_q").where_contains("body", "café ☕*?").build() {
+        .Ok(q) => {
+            assert q.placeholder_count() == 1
+            assert q.params()[0].as_text() == .Some("*café ☕[*][?]*")
+        },
+        .Err(_) => assert false,
+    }
+    provide { Sqlite } {
+        let conn = hard_open(":memory:")
+        assert conn.execute(hard_query(create_table("items")
+            .column(id_column("id")).column(text_column("name"))
+            .column(text_column("created_at")).column(text_column("updated_at"))
+            .build(false))) is .Ok(_)
+        match conn.execute(hard_query(insert_into("items").set("name", text("a")).build())) {
+            .Ok(r) => assert r.last_insert_id == 1,
+            .Err(m) => assert m.is_empty(),
+        }
+        // UPDATE / DELETE / 0-row INSERT report no insert id.
+        match conn.execute(hard_query(update_table("items").set("name", text("b"))
+            .where_eq("id", int(1)).build())) {
+            .Ok(r) => assert r.rows_affected == 1 && r.last_insert_id == 0,
+            .Err(m) => assert m.is_empty(),
+        }
+        match conn.execute(hard_query(insert_into("items").or_ignore()
+            .set("id", int(1)).set("name", text("dup")).build())) {
+            .Ok(r) => assert r.rows_affected == 0 && r.last_insert_id == 0,
+            .Err(m) => assert m.is_empty(),
+        }
+        assert conn.last_insert_id() == 1
+        match conn.execute(hard_query(delete_from("items")
+            .where_eq("id", int(1)).build())) {
+            .Ok(r) => assert r.rows_affected == 1 && r.last_insert_id == 0,
+            .Err(m) => assert m.is_empty(),
+        }
+        // Failed save_at must not stamp the record.
+        let items = Model.new("items", "id").column("name", true).with_timestamps()
+        let rec = items.new_record()
+        rec.set("id", int(1))
+        rec.set("name", text("x"))
+        // id 1 was deleted; re-insert succeeds, then a conflicting
+        // second record with same id fails on save.
+        assert items.save_at(mut conn, mut rec, "2026-12-31T00:00:00Z") is .Ok(_)
+        assert rec.text("created_at") == .Some("2026-12-31T00:00:00Z")
+        let dup = items.new_record()
+        dup.set("id", int(1))
+        dup.set("name", text("y"))
+        assert items.save_at(mut conn, mut dup, "2027-01-01T00:00:00Z") is .Err(_)
+        assert !dup.has("created_at")
+        assert !dup.has("updated_at")
+        assert !dup.is_dirty("created_at")
+        assert !dup.is_persisted()
+        conn.close()
+    }
+}
