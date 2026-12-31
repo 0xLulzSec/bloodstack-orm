@@ -385,6 +385,7 @@ priv fn sqlite_run(db: u64, q: Query, collect: bool) -> Result<SqliteOutcome, st
         let _ = Sqlite.finalize(stmt)
         return .Err(m.clone())
     }
+    let rowid_before = Sqlite.last_rowid(db)
     let rows = Vec.new<Row>()
     let failure = ""
     let stepped: u64 = 0
@@ -404,6 +405,17 @@ priv fn sqlite_run(db: u64, q: Query, collect: bool) -> Result<SqliteOutcome, st
                 let count = Sqlite.column_count(stmt)
                 if count < 0 || count.to_u64() > max_columns() {
                     failure = "result column count exceeds ${max_columns()}"
+                    break
+                }
+                // Charge containers, not just payload: per row,
+                // per column name and per Value (Vec slots, enum
+                // tag, allocation header). Payload-only counting
+                // let wide integer results retain hundreds of
+                // MiB under the nominal cap. The row charge is
+                // taken before any value is materialized.
+                result_bytes = result_bytes + 128 + count.to_u64() * 136
+                if result_bytes > max_result_bytes() {
+                    failure = "result size exceeds ${max_result_bytes()} bytes; add a limit or select fewer columns"
                     break
                 }
                 let columns = Vec.new<str>()
@@ -460,15 +472,22 @@ priv fn sqlite_run(db: u64, q: Query, collect: bool) -> Result<SqliteOutcome, st
         || verb == "REPLACE"
     let is_insert = verb == "INSERT" || verb == "REPLACE"
     let changed = Sqlite.changes64(db)
+    let rowid_after = Sqlite.last_rowid(db)
+    // This statement's insert id is valid only when rows actually
+    // changed AND the target is a rowid table. A 0-row INSERT
+    // (OR IGNORE / ON CONFLICT DO NOTHING / SELECT matching
+    // nothing) and a WITHOUT ROWID insert both leave last_rowid
+    // naming an earlier row; reporting it would hand the caller
+    // another row's identity. rowid_changed separately tracks any
+    // rowid movement during non-insert DML for the connection's
+    // historical id (SQLite ignores trigger inserts there).
+    let id_valid = is_insert && changed > 0 && insert_target_has_rowid(db, q.sql)
     .Ok(SqliteOutcome {
         rows: rows,
         rows_affected: if is_dml && changed > 0 { changed.to_u64() } else { 0 },
-        // A 0-row INSERT (INSERT ... SELECT matching nothing,
-        // INSERT OR IGNORE skipped) did not insert: last_rowid
-        // still names an earlier row and must not be reported
-        // as this statement's id.
-        last_insert_id: if is_insert && changed > 0 { Sqlite.last_rowid(db) } else { 0 },
-        insert_id_valid: is_insert && changed > 0,
+        last_insert_id: rowid_after,
+        insert_id_valid: id_valid,
+        rowid_changed: is_dml && rowid_after != rowid_before,
     })
 }
 
@@ -477,10 +496,168 @@ priv struct SqliteOutcome {
     priv rows_affected: u64
     priv last_insert_id: i64
     priv insert_id_valid: bool
+    priv rowid_changed: bool
 }
 
 // First keyword of a builder/internal statement, uppercased by
 // construction (builders and internal SQL are written uppercase).
+// True when DDL carries the WITHOUT ROWID table option: the two
+// words as consecutive tokens outside any quoted section. A column
+// or literal merely containing the phrase does not count.
+priv fn ddl_without_rowid(sql: str) -> bool {
+    let prev_without = false
+    let i: u64 = 0
+    loop {
+        if i >= sql.len() { break }
+        let b = sql.byte(i)
+        if b == 39 || b == 34 || b == 96 {
+            let quote = b
+            i = i + 1
+            loop {
+                if i >= sql.len() { break }
+                if sql.byte(i) == quote {
+                    if i + 1 < sql.len() && sql.byte(i + 1) == quote {
+                        i = i + 2
+                        continue
+                    }
+                    i = i + 1
+                    break
+                }
+                i = i + 1
+            }
+            prev_without = false
+            continue
+        }
+        if b == 91 {
+            loop {
+                if i >= sql.len() { break }
+                let c = sql.byte(i)
+                i = i + 1
+                if c == 93 { break }
+            }
+            prev_without = false
+            continue
+        }
+        let letter = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+        if !letter {
+            if b != 32 && b != 9 && b != 10 && b != 13 { prev_without = false }
+            i = i + 1
+            continue
+        }
+        let word = Vec.new<u8>()
+        loop {
+            if i >= sql.len() { break }
+            let c = sql.byte(i)
+            let word_byte = (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+                || (c >= 48 && c <= 57) || c == 95
+            if !word_byte { break }
+            word.push(if c >= 97 && c <= 122 { c - 32 } else { c })
+            i = i + 1
+        }
+        let is_without = word.len() == 7
+            && word[0] == 87 && word[1] == 73 && word[2] == 84
+            && word[3] == 72 && word[4] == 79 && word[5] == 85
+            && word[6] == 84
+        let is_rowid = word.len() == 5
+            && word[0] == 82 && word[1] == 79 && word[2] == 87
+            && word[3] == 73 && word[4] == 68
+        if prev_without && is_rowid { return true }
+        prev_without = is_without
+    }
+    false
+}
+
+// The quoted target table of a builder INSERT/REPLACE:
+// INSERT [OR IGNORE|OR REPLACE] INTO "t" ... / REPLACE INTO "t".
+// "" when the shape is not exactly that (fail closed: no insert id
+// is reported for a statement whose target cannot be identified).
+priv fn insert_target_table(sql: str) -> str {
+    let words = Vec.new<str>()
+    let i: u64 = 0
+    loop {
+        if words.len() >= 4 || i >= sql.len() { break }
+        let b = sql.byte(i)
+        if b == 34 {
+            // Quoted identifier: the table, once INTO was seen.
+            if words.len() == 0 || words[words.len() - 1] != "INTO" {
+                return ""
+            }
+            let name = Vec.new<u8>()
+            i = i + 1
+            loop {
+                if i >= sql.len() { return "" }
+                let c = sql.byte(i)
+                if c == 34 {
+                    if i + 1 < sql.len() && sql.byte(i + 1) == 34 {
+                        name.push(34)
+                        i = i + 2
+                        continue
+                    }
+                    break
+                }
+                name.push(c)
+                i = i + 1
+            }
+            let buf = std.bytes.Bytes.new()
+            for byte in name { buf.push_byte(byte) }
+            let table = buf.to_str() ?? "\u{0}"
+            if !valid_identifier(table) { return "" }
+            return table.clone()
+        }
+        let letter = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+        if !letter { i = i + 1; continue }
+        let start = i
+        loop {
+            if i >= sql.len() { break }
+            let c = sql.byte(i)
+            if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122)) { break }
+            i = i + 1
+        }
+        // ASCII letters only between start and i: both offsets are
+        // UTF-8 boundaries by construction.
+        words.push(sql[start..i].clone())
+    }
+    ""
+}
+
+// DDL of a table (temp schema shadows main), "" when not found.
+priv fn table_ddl(db: u64, table: str) -> str needs { Sqlite } {
+    let masters = Vec.new<str>()
+    masters.push("sqlite_temp_master")
+    masters.push("sqlite_master")
+    for master in masters {
+        let params = Vec.new<Value>()
+        params.push(.Text(table.clone()))
+        let ran = sqlite_run(db, query_make(
+            "SELECT \"sql\" FROM \"${master}\" WHERE \"type\" = 'table' AND \"name\" = ?",
+            params), true)
+        match ran {
+            .Ok(outcome) => {
+                if !outcome.rows.is_empty() {
+                    match outcome.rows[0].text("sql") {
+                        .Some(ddl) => return ddl.clone(),
+                        .None => return "",
+                    }
+                }
+            },
+            .Err(_) => return "",
+        }
+    }
+    ""
+}
+
+// sqlite3_last_insert_rowid names a row of THIS insert only when
+// the target is a rowid table. A WITHOUT ROWID target (or a view,
+// or an unidentifiable target) leaves it naming an earlier row:
+// reporting it would hand the caller another row's identity.
+priv fn insert_target_has_rowid(db: u64, sql: str) -> bool needs { Sqlite } {
+    let table = insert_target_table(sql)
+    if table.is_empty() { return false }
+    let ddl = table_ddl(db, table)
+    if ddl.is_empty() { return false }
+    !ddl_without_rowid(ddl)
+}
+
 priv fn sql_verb(sql: str) -> str {
     let i: u64 = 0
     loop {
