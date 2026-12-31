@@ -1,13 +1,23 @@
 # bloodstack-orm
 
-A SQLite query builder and model layer in **pure Blood Lang** — schema
-builder, migrations, relations and transactions included. No dependencies:
-one Blood package.
+A SQLite ORM for **Blood Lang**: query builder, schema builder,
+migrations, models, relations and transactions, with a native driver
+that executes against a real database file.
+
+Blood's standard library has no SQLite driver, so the driver in
+`sqlite.blood` binds the SQLite C API directly through FFI. The
+library is the official SQLite amalgamation **pinned at 3.50.4** in
+`vendor/` (public domain; SHA-256 of both files recorded in
+`vendor/README.md`) and compiled into your program by the package
+manifest. No system libsqlite3 is linked, so every machine runs the
+same SQLite version; `sqlite_version()` reports it at runtime and a
+test asserts it equals the pin.
 
 ## Security model
 
 Values are **never interpolated into SQL text**. Every value travels in
-`Query.params` and is bound by the driver to a `?` placeholder:
+`Query.params` and is bound by the driver with `sqlite3_bind_*` to a
+`?` placeholder:
 
 ```blood
 let q = select("users").where_eq("name", text("x'; DROP TABLE users; --")).build()
@@ -30,32 +40,56 @@ blood pkg add bloodstack_orm
 ```
 
 Or vendor the package and add it as a path dependency in `package.blood`.
+Because the driver uses FFI, the dependency needs FFI access granted:
+
+```blood
+Dep { name: "bloodstack_orm", source: .Git { url: "https://github.com/0xLulzSec/bloodstack-orm.git", tag: "v0.2.0" }, caps: [.Fs], allow_ffi: true }
+```
 
 ## Execution
 
-Blood's standard library has no SQLite driver, so this package generates
-SQL plus bound parameters and hands both to a driver through `Connection`.
-A native adapter implements two operations:
-
-- `execute(query)` — prepare `query.sql`, bind `query.params` in order to
-  the `?` placeholders (`query.bind_plan()` lists them, e.g. `["1:TEXT",
-  "2:INTEGER"]`), step, report rows affected and last insert rowid.
-- `query(query)` — same binding, then read each row into a `Row`.
-
-The adapter must never format a parameter into the SQL text.
-
-A recording driver ships in the package so the whole stack runs and is
-testable today: it records every query and returns queued results/rows,
-with `fail_next(message)` for error injection.
+Open a database file (created when absent) or `":memory:"`, provide
+the `Sqlite` service once at the program root, and execute. Running
+SQL carries `needs { Sqlite }`; building queries, schemas and records
+is effect-free.
 
 ```blood
-let conn = Connection.recording()
-conn.queue_result(1, 42)              // rows affected, last insert id
-let result = conn.execute(query)      // Result<ExecResult, str>
-let rows = conn.query(select_query)   // Result<Vec<Row>, str>
-let one = conn.query_one(select_query)
-let n = conn.query_int(count_query)
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { Sqlite } {
+        let conn = match Connection.open("app.db") {
+            .Ok(c) => c,
+            .Err(msg) => return,
+        }
+        let insert_q = insert_into("users").set("name", text("Ana")).build()
+        if insert_q is .Ok(q) {
+            let inserted = conn.execute(q)   // Result<ExecResult, str>
+        }
+        let select_q = select("users").build()
+        if select_q is .Ok(q) {
+            let rows = conn.query(q)         // Result<Vec<Row>, str>
+        }
+        conn.close()
+    }
+}
 ```
+
+Every open applies `PRAGMA foreign_keys = ON`,
+`busy_timeout = 5000`, `journal_mode = WAL` and
+`synchronous = NORMAL`. `execute` reports rows affected and the last
+insert rowid; `query` returns `Row`s with column names and typed
+values (integer, float, text, blob, null — booleans are stored as
+integers, as SQLite expects, and read back as integers).
+`query_one` and `query_int` cover single-row and scalar results.
+Errors come back as `Result<_, str>` carrying SQLite's own message,
+for example a unique-constraint violation. One statement per query:
+trailing SQL after the first statement is refused with an error,
+never silently dropped.
+
+A recording driver (`Connection.recording()`) ships alongside for
+unit tests of query generation: it records every query and returns
+queued results/rows, with `fail_next(message)` for error injection.
+Both drivers share the same `Connection` API and effects, so code
+written against one runs against the other.
 
 ## Query builder
 
@@ -160,7 +194,7 @@ let create_posts = create_table("posts")
     .column(timestamp_column("created_at").default_current_timestamp())
     .build(true)   // CREATE TABLE IF NOT EXISTS ...
 
-create_index("idx_users_email", "users", email_col, true, true)
+create_index("idx_users_email", "users", ["email"], true, true)
 add_column("users", text_column("bio"))
 rename_column("users", "bio", "about")
 drop_column("users", "about")
@@ -176,8 +210,8 @@ the SQLite escaping rule) and `default_current_timestamp()`.
 
 ```blood
 let migrator = Migrator.new()
-    .add(Migration.new(1, "create_users").add_up(create_users).add_down(drop_users))
-    .add(Migration.new(2, "create_posts").add_up(create_posts).add_down(drop_posts))
+    .add(Migration.new(1, "create_users").add_up(create_users_q).add_down(drop_users_q))
+    .add(Migration.new(2, "create_posts").add_up(create_posts_q).add_down(drop_posts_q))
 
 let applied_now = migrator.apply(mut conn, already_applied_versions)
 let rolled_back = migrator.rollback_last(mut conn, applied_versions)
@@ -185,7 +219,9 @@ let rolled_back = migrator.rollback_last(mut conn, applied_versions)
 
 Each migration runs in its own transaction together with its
 `schema_migrations` record; a failure rolls that migration back and stops
-the run. Duplicate versions are rejected before anything executes.
+the run. Duplicate versions are rejected before anything executes. The
+caller supplies the already-applied versions (read them with
+`Migrator.applied_query()`); `apply` returns the versions it applied.
 
 ## Transactions
 
@@ -204,11 +240,34 @@ conn.run_in_transaction(batch)   // BEGIN, all queries, COMMIT;
 ## Example and tests
 
 `blood run` executes the program in `main.blood` (also reproduced in
-`examples/README.md`). `blood test` runs the test suite, which covers
-parameterization, injection rejection, every builder, schema generation,
-migrations, transactions with savepoints, model dirty tracking and
-relations.
+`examples/README.md`): it opens a real database file in `/tmp`, creates
+the table, saves a model record and reads it back. `blood test` runs
+the suite: builder and parameterization tests, plus real-driver tests
+in `sqlite_tests.blood` that run CRUD, blob/float/null/boolean
+round-trips, constraint errors, persistence across close and reopen,
+migrations with rollback, and transactions with savepoints against
+actual database files in `/tmp`.
+
+## Limits
+
+- SQLite only, one connection per `Connection`; there is no pool.
+  Open one connection per thread or guard a shared one yourself.
+- The vendored amalgamation adds roughly 9 MB of C source to the
+  package and is compiled on each fresh build. Linux and macOS link
+  settings are declared in the manifest; Windows is untested.
+- `execute` drains and discards any rows a statement returns
+  (including `RETURNING`); use `query` when you need them.
+- Booleans read back as integers 0/1, because SQLite has no boolean
+  type. `Row.boolean()` / `Record.boolean()` convert.
+- Timestamps are caller-supplied ISO-8601 text bound as parameters;
+  the package does not read the clock.
+- History (`history_sql`, `history_len`) records every attempted
+  statement, including ones SQLite then rejected.
+- Schema changes beyond the builder helpers (composite keys, check
+  constraints, triggers, views) need hand-written `Query` values;
+  they still bind parameters and run through the same driver.
 
 ## License
 
-MIT — see `LICENSE`.
+MIT — see `LICENSE`. The vendored SQLite amalgamation in `vendor/`
+is public domain; see `vendor/README.md`.

@@ -1,0 +1,362 @@
+namespace bloodstack_orm
+
+// Real-driver tests: every test here runs against an actual SQLite
+// database file in /tmp through the FFI driver. Nothing is queued
+// or faked; assertions read back what SQLite stored.
+
+fn must_query(r: Result<Query, str>) -> Query {
+    match r {
+        .Ok(q) => q.clone(),
+        .Err(m) => Query.new("SELECT '${m}'", Vec.new<Value>()),
+    }
+}
+
+fn must_open(path: str) -> Connection needs { Sqlite } {
+    match Connection.open(path) {
+        .Ok(c) => c.clone(),
+        .Err(m) => {
+            assert m.is_empty()
+            Connection.recording()
+        },
+    }
+}
+
+fn must_exec(mut conn: Connection, q: Query) -> ExecResult needs { Sqlite } {
+    match conn.execute(q) {
+        .Ok(r) => r.clone(),
+        .Err(m) => {
+            assert m.is_empty()
+            ExecResult.new(0, 0)
+        },
+    }
+}
+
+fn must_rows(mut conn: Connection, q: Query) -> Vec<Row> needs { Sqlite } {
+    match conn.query(q) {
+        .Ok(rows) => rows.clone(),
+        .Err(m) => {
+            assert m.is_empty()
+            Vec.new<Row>()
+        },
+    }
+}
+
+fn count_rows(mut conn: Connection, table: str) -> i64 needs { Sqlite } {
+    let q = must_query(select(table).count_query())
+    match conn.query_int(q) {
+        .Ok(.Some(n)) => n,
+        _ => -1,
+    }
+}
+
+fn fresh_users(mut conn: Connection) needs { Sqlite } {
+    let _ = must_exec(mut conn, must_query(drop_table("users", true)))
+    let create = create_table("users")
+        .column(id_column("id").autoincrement())
+        .column(text_column("name").not_null())
+        .column(text_column("email").not_null().unique())
+        .column(int_column("age"))
+        .column(real_column("score"))
+        .column(bool_column("admin"))
+        .column(blob_column("avatar"))
+        .column(timestamp_column("created_at"))
+        .column(timestamp_column("updated_at"))
+        .build(false)
+    let _ = must_exec(mut conn, must_query(create))
+}
+
+
+test "sqlite linked library is the pinned version" {
+    provide { Sqlite } {
+        assert sqlite_version() == "3.50.4"
+    }
+}
+
+test "sqlite crud against a real database file" {
+    provide { Sqlite } {
+        let path = "/tmp/bloodstack-orm-test-crud.db"
+        let conn = must_open(path)
+        assert conn.driver_name() == "sqlite"
+        assert conn.is_open()
+        fresh_users(mut conn)
+
+        // Create, including an injection attempt stored as plain text.
+        let evil = "x'; DROP TABLE users; --"
+        let ana = must_exec(mut conn, must_query(
+            insert_into("users")
+                .set("name", text("Ana"))
+                .set("email", text("ana@example.com"))
+                .set("age", int(31))
+                .set("score", float(9.5))
+                .set("admin", boolean(true))
+                .build()))
+        assert ana.rows_affected == 1
+        assert ana.last_insert_id == 1
+        let bob = must_exec(mut conn, must_query(
+            insert_into("users")
+                .set("name", text(evil))
+                .set("email", text("bob@example.com"))
+                .set("age", sql_null())
+                .set("admin", boolean(false))
+                .build()))
+        assert bob.last_insert_id == 2
+        assert count_rows(mut conn, "users") == 2
+
+        // Read back: types round-trip, bool reads as integer 1/0.
+        let rows = must_rows(mut conn, must_query(
+            select("users").order_by("id", "asc").build()))
+        assert rows.len() == 2
+        assert rows[0].text("name") == .Some("Ana")
+        assert rows[0].int("age") == .Some(31)
+        assert rows[0].float("score") == .Some(9.5)
+        assert rows[0].int("admin") == .Some(1)
+        assert rows[0].boolean("admin") == .Some(true)
+        assert rows[1].text("name") == .Some(evil)
+        assert rows[1].get("age").is_null()
+        assert rows[1].int("admin") == .Some(0)
+
+        // Blob round-trip with embedded NUL bytes.
+        let avatar = Vec.new<u8>()
+        avatar.push(0)
+        avatar.push(255)
+        avatar.push(0)
+        avatar.push(65)
+        let _ = must_exec(mut conn, must_query(
+            update_table("users").set("avatar", blob(avatar))
+                .where_eq("id", int(1)).build()))
+        let with_blob = must_rows(mut conn, must_query(
+            select("users").column("avatar").where_eq("id", int(1)).build()))
+        assert values_equal(with_blob[0].get("avatar"), blob(avatar))
+
+        // Update + delete report real affected-row counts.
+        let updated = must_exec(mut conn, must_query(
+            update_table("users").set("age", int(32))
+                .where_eq("email", text("ana@example.com")).build()))
+        assert updated.rows_affected == 1
+        let none = must_exec(mut conn, must_query(
+            update_table("users").set("age", int(0))
+                .where_eq("email", text("nobody@example.com")).build()))
+        assert none.rows_affected == 0
+        let deleted = must_exec(mut conn, must_query(
+            delete_from("users").where_eq("id", int(2)).build()))
+        assert deleted.rows_affected == 1
+        assert count_rows(mut conn, "users") == 1
+
+        // Unique constraint violation is a real SQLite error.
+        let dup = conn.execute(must_query(
+            insert_into("users")
+                .set("name", text("Ana Clone"))
+                .set("email", text("ana@example.com"))
+                .build()))
+        assert dup is .Err(_)
+        assert count_rows(mut conn, "users") == 1
+
+        // Trailing second statement is refused, not dropped.
+        let multi = conn.execute(Query.new(
+            "SELECT 1; DROP TABLE users", Vec.new<Value>()))
+        assert multi is .Err(_)
+        assert count_rows(mut conn, "users") == 1
+
+        conn.close()
+        assert !conn.is_open()
+        let after_close = conn.execute(must_query(
+            select("users").count_query()))
+        assert after_close is .Err(_)
+    }
+}
+
+test "sqlite data persists across close and reopen" {
+    provide { Sqlite } {
+        let path = "/tmp/bloodstack-orm-test-persist.db"
+        let conn = must_open(path)
+        fresh_users(mut conn)
+        let _ = must_exec(mut conn, must_query(
+            insert_into("users")
+                .set("name", text("Persisted"))
+                .set("email", text("persisted@example.com"))
+                .build()))
+        conn.close()
+
+        let again = must_open(path)
+        let rows = must_rows(mut again, must_query(
+            select("users").column("name").build()))
+        assert rows.len() == 1
+        assert rows[0].text("name") == .Some("Persisted")
+        again.close()
+    }
+}
+
+test "sqlite migrations apply roll back and reapply" {
+    provide { Sqlite } {
+        let path = "/tmp/bloodstack-orm-test-migrate.db"
+        let conn = must_open(path)
+        let _ = must_exec(mut conn, must_query(drop_table("users", true)))
+        let _ = must_exec(mut conn, must_query(drop_table("schema_migrations", true)))
+
+        let create_users = create_table("users")
+            .column(id_column("id").autoincrement())
+            .column(text_column("email").not_null().unique())
+            .build(false)
+        let add_age = add_column("users", int_column("age"))
+        let migrator = Migrator.new()
+            .add(Migration.new(1, "create users")
+                .add_up(must_query(create_users))
+                .add_down(must_query(drop_table("users", false))))
+            .add(Migration.new(2, "add age")
+                .add_up(must_query(add_age))
+                .add_down(must_query(drop_column("users", "age"))))
+
+        let applied = migrator.apply(mut conn, Vec.new<i64>())
+        match applied {
+            .Ok(versions) => assert versions.len() == 2 && versions[0] == 1 && versions[1] == 2,
+            .Err(m) => assert m.is_empty(),
+        }
+        // The migrated schema really accepts the new column.
+        let _ = must_exec(mut conn, must_query(
+            insert_into("users")
+                .set("email", text("mig@example.com"))
+                .set("age", int(40))
+                .build()))
+        assert count_rows(mut conn, "schema_migrations") == 2
+
+        // Applying again with the recorded versions is a no-op.
+        let recorded = Vec.new<i64>()
+        recorded.push(1)
+        recorded.push(2)
+        match migrator.apply(mut conn, recorded) {
+            .Ok(versions) => assert versions.is_empty(),
+            .Err(m) => assert m.is_empty(),
+        }
+
+        // Roll back version 2: the age column is really gone.
+        match migrator.rollback_last(mut conn, recorded) {
+            .Ok(.Some(v)) => assert v == 2,
+            _ => assert false,
+        }
+        let gone = conn.execute(must_query(
+            insert_into("users")
+                .set("email", text("mig2@example.com"))
+                .set("age", int(41))
+                .build()))
+        assert gone is .Err(_)
+        assert count_rows(mut conn, "schema_migrations") == 1
+
+        conn.close()
+    }
+}
+
+test "sqlite transaction commit rollback and savepoint" {
+    provide { Sqlite } {
+        let path = "/tmp/bloodstack-orm-test-tx.db"
+        let conn = must_open(path)
+        fresh_users(mut conn)
+
+        // Rollback discards the insert.
+        assert conn.begin() is .Ok(_)
+        let _ = must_exec(mut conn, must_query(
+            insert_into("users")
+                .set("name", text("Rolled Back"))
+                .set("email", text("rollback@example.com"))
+                .build()))
+        assert count_rows(mut conn, "users") == 1
+        assert conn.rollback() is .Ok(_)
+        assert count_rows(mut conn, "users") == 0
+
+        // Nested savepoint rollback keeps the outer insert.
+        assert conn.begin() is .Ok(_)
+        let _ = must_exec(mut conn, must_query(
+            insert_into("users")
+                .set("name", text("Outer"))
+                .set("email", text("outer@example.com"))
+                .build()))
+        assert conn.begin() is .Ok(_)
+        assert conn.transaction_depth() == 2
+        let _ = must_exec(mut conn, must_query(
+            insert_into("users")
+                .set("name", text("Inner"))
+                .set("email", text("inner@example.com"))
+                .build()))
+        assert conn.rollback() is .Ok(_)
+        assert conn.commit() is .Ok(_)
+        assert !conn.in_transaction()
+        let rows = must_rows(mut conn, must_query(
+            select("users").column("name").build()))
+        assert rows.len() == 1
+        assert rows[0].text("name") == .Some("Outer")
+
+        // A failing batch rolls back atomically.
+        let batch = Vec.new<Query>()
+        batch.push(must_query(insert_into("users")
+            .set("name", text("Batch"))
+            .set("email", text("batch@example.com"))
+            .build()))
+        batch.push(must_query(insert_into("users")
+            .set("name", text("Batch Dup"))
+            .set("email", text("outer@example.com"))
+            .build()))
+        assert conn.run_in_transaction(batch) is .Err(_)
+        assert count_rows(mut conn, "users") == 1
+
+        conn.close()
+    }
+}
+
+test "sqlite model save find update destroy" {
+    provide { Sqlite } {
+        let path = "/tmp/bloodstack-orm-test-model.db"
+        let conn = must_open(path)
+        fresh_users(mut conn)
+
+        let users = Model.new("users", "id")
+            .column("name", true)
+            .column("email", true)
+            .column("age", true)
+            .with_timestamps()
+
+        let ana = users.new_record()
+        ana.set("name", text("Ana"))
+        ana.set("email", text("ana@example.com"))
+        ana.set("age", int(31))
+        match users.save_at(mut conn, mut ana, "2026-12-31T12:00:00Z") {
+            .Ok(r) => assert r.rows_affected == 1,
+            .Err(m) => assert m.is_empty(),
+        }
+        assert ana.int("id") == .Some(1)
+        assert ana.is_persisted()
+
+        match users.find(mut conn, int(1)) {
+            .Ok(.Some(found)) => {
+                assert found.text("name") == .Some("Ana")
+                assert found.int("age") == .Some(31)
+                assert found.text("created_at") == .Some("2026-12-31T12:00:00Z")
+            },
+            _ => assert false,
+        }
+        match users.find(mut conn, int(999)) {
+            .Ok(.None) => {},
+            _ => assert false,
+        }
+
+        ana.set("age", int(32))
+        match users.save_at(mut conn, mut ana, "2027-01-01T00:00:00Z") {
+            .Ok(r) => assert r.rows_affected == 1,
+            .Err(m) => assert m.is_empty(),
+        }
+        match users.all(mut conn) {
+            .Ok(records) => {
+                assert records.len() == 1
+                assert records[0].int("age") == .Some(32)
+                assert records[0].text("updated_at") == .Some("2027-01-01T00:00:00Z")
+            },
+            .Err(m) => assert m.is_empty(),
+        }
+
+        match users.destroy(mut conn, mut ana) {
+            .Ok(r) => assert r.rows_affected == 1,
+            .Err(m) => assert m.is_empty(),
+        }
+        assert count_rows(mut conn, "users") == 0
+
+        conn.close()
+    }
+}

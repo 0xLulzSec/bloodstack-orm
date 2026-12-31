@@ -206,7 +206,7 @@ pub fn Model.delete_query(m: Model, r: Record) -> Result<Query, str> {
 
 // ---------- model execution ----------
 
-pub fn Model.find(m: Model, mut conn: Connection, id: Value) -> Result<Option<Record>, str> {
+pub fn Model.find(m: Model, mut conn: Connection, id: Value) -> Result<Option<Record>, str> needs { Sqlite } {
     let q = m.find_query(id)
     if q is .Err(msg) { return .Err(msg.clone()) }
     let row = conn.query_one(ok_query(q))
@@ -217,7 +217,7 @@ pub fn Model.find(m: Model, mut conn: Connection, id: Value) -> Result<Option<Re
     }
 }
 
-pub fn Model.all(m: Model, mut conn: Connection) -> Result<Vec<Record>, str> {
+pub fn Model.all(m: Model, mut conn: Connection) -> Result<Vec<Record>, str> needs { Sqlite } {
     let q = m.all_query().build()
     if q is .Err(msg) { return .Err(msg.clone()) }
     let rows = conn.query(ok_query(q))
@@ -236,7 +236,7 @@ pub fn Model.all(m: Model, mut conn: Connection) -> Result<Vec<Record>, str> {
 // bound as a parameter like every other value. After an insert, the
 // driver's last insert id becomes the record's primary key (when the
 // record did not already carry one).
-pub fn Model.save_at(m: Model, mut conn: Connection, mut r: Record, now: str) -> Result<ExecResult, str> {
+pub fn Model.save_at(m: Model, mut conn: Connection, mut r: Record, now: str) -> Result<ExecResult, str> needs { Sqlite } {
     if m.timestamps && !now.is_empty() {
         if !r.persisted && !r.has("created_at") { r.set("created_at", text(now)) }
         r.set("updated_at", text(now))
@@ -256,11 +256,11 @@ pub fn Model.save_at(m: Model, mut conn: Connection, mut r: Record, now: str) ->
     result
 }
 
-pub fn Model.save(m: Model, mut conn: Connection, mut r: Record) -> Result<ExecResult, str> {
+pub fn Model.save(m: Model, mut conn: Connection, mut r: Record) -> Result<ExecResult, str> needs { Sqlite } {
     m.save_at(mut conn, mut r, "")
 }
 
-pub fn Model.destroy(m: Model, mut conn: Connection, mut r: Record) -> Result<ExecResult, str> {
+pub fn Model.destroy(m: Model, mut conn: Connection, mut r: Record) -> Result<ExecResult, str> needs { Sqlite } {
     let q = m.delete_query(r)
     if q is .Err(msg) { return .Err(msg.clone()) }
     let result = conn.execute(ok_query(q))

@@ -7,7 +7,19 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [0.2.0] - Unreleased
 
-In progress. This entry is finalized when the release is tagged.
+### Added
+
+- Native SQLite driver: Blood's standard library has no SQLite driver,
+  so `sqlite.blood` binds the SQLite C API through FFI to the official
+  amalgamation pinned at 3.50.4 in `vendor/` (public domain, SHA-256
+  recorded). `Connection.open(path)` executes against a real database
+  file with every value bound as a parameter.
+- Execution APIs carry `needs { Sqlite }`; the program root provides
+  the service once. Query, schema and record building stay effect-free.
+- Real-driver tests (`sqlite_tests.blood`): CRUD, type round-trips,
+  constraint errors, persistence across reopen, migrations with
+  rollback, and transactions with savepoints against actual database
+  files.
 
 ## [0.1.0] - 2026-12-31
 

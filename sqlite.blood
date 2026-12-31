@@ -1,0 +1,274 @@
+namespace bloodstack_orm
+
+// Native SQLite driver.
+//
+// Blood's standard library ships no SQLite driver, so this package
+// binds the SQLite C API directly through FFI. The library itself is
+// the official amalgamation pinned at 3.50.4 in vendor/ (public
+// domain, SHA-256 recorded in vendor/README.md) and compiled into the
+// program by the package manifest — no system libsqlite3 is linked,
+// so the version is the same on every machine.
+//
+// Execution functions carry `needs { Sqlite }`: the root of the
+// program (main or a test) provides the service once:
+//
+//     provide { Sqlite } { ... }
+//
+// and a consumer package must grant FFI access to this package
+// (`allow_ffi: true` on the dependency). Query building, schema
+// building and record handling stay effect-free; only running SQL
+// needs the service.
+//
+// Every value is bound with sqlite3_bind_* to a "?" placeholder.
+// Nothing is ever formatted into SQL text.
+
+pub shareable extern service Sqlite {
+    fn open(@ptr path: [u8], mut db: u64) -> i32 = "sqlite3_open"
+    fn close(db: u64) -> i32 = "sqlite3_close"
+    fn prepare(db: u64, @ptr sql: [u8], nbyte: i32, mut stmt: u64, mut tail: u64) -> i32 = "sqlite3_prepare_v2"
+    fn bind_text(stmt: u64, idx: i32, @ptr text: [u8], n: i32, destructor: u64) -> i32 = "sqlite3_bind_text"
+    fn bind_blob(stmt: u64, idx: i32, @ptr data: [u8], n: i32, destructor: u64) -> i32 = "sqlite3_bind_blob"
+    fn bind_int64(stmt: u64, idx: i32, value: i64) -> i32 = "sqlite3_bind_int64"
+    fn bind_double(stmt: u64, idx: i32, value: f64) -> i32 = "sqlite3_bind_double"
+    fn bind_null(stmt: u64, idx: i32) -> i32 = "sqlite3_bind_null"
+    fn step(stmt: u64) -> i32 = "sqlite3_step"
+    fn finalize(stmt: u64) -> i32 = "sqlite3_finalize"
+    fn column_count(stmt: u64) -> i32 = "sqlite3_column_count"
+    fn column_name(stmt: u64, idx: i32) -> u64 = "sqlite3_column_name"
+    fn column_type(stmt: u64, idx: i32) -> i32 = "sqlite3_column_type"
+    fn column_int64(stmt: u64, idx: i32) -> i64 = "sqlite3_column_int64"
+    fn column_double(stmt: u64, idx: i32) -> f64 = "sqlite3_column_double"
+    fn column_text(stmt: u64, idx: i32) -> u64 = "sqlite3_column_text"
+    fn column_blob(stmt: u64, idx: i32) -> u64 = "sqlite3_column_blob"
+    fn column_bytes(stmt: u64, idx: i32) -> i32 = "sqlite3_column_bytes"
+    fn changes(db: u64) -> i32 = "sqlite3_changes"
+    fn last_rowid(db: u64) -> i64 = "sqlite3_last_insert_rowid"
+    fn errmsg(db: u64) -> u64 = "sqlite3_errmsg"
+    fn libversion() -> u64 = "sqlite3_libversion"
+    fn memcpy(@ptr mut dst: [u8], src: u64, n: u64) -> u64 = "memcpy"
+    fn strlen(ptr: u64) -> u64 = "strlen"
+}
+
+// SQLite result codes used here.
+fn rc_ok() -> i32 { 0 }
+fn rc_row() -> i32 { 100 }
+fn rc_done() -> i32 { 101 }
+
+// SQLITE_TRANSIENT: SQLite copies the bound bytes before returning.
+fn transient() -> u64 { 18446744073709551615 }
+
+fn keep<T>(_v: T) {}
+
+fn cbytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = std.bytes.of_str(s)
+    out.push(0)
+    out
+}
+
+fn read_bytes(ptr: u64, len: u64) -> Vec<u8> needs { Sqlite } {
+    let out = Vec.new<u8>()
+    if ptr == 0 || len == 0 { return out }
+    let buf = std.bytes.Bytes.with_capacity(len)
+    buf.resize(len, 0)
+    let _ = Sqlite.memcpy(mut buf.slice_mut(0, len), ptr, len)
+    let i: u64 = 0
+    loop {
+        if i >= len { break }
+        out.push(buf.view_of()[i])
+        i = i + 1
+    }
+    out
+}
+
+fn read_cstr(ptr: u64) -> str needs { Sqlite } {
+    if ptr == 0 { return "" }
+    let len = Sqlite.strlen(ptr)
+    let buf = std.bytes.Bytes.with_capacity(len)
+    buf.resize(len, 0)
+    if len > 0 {
+        let _ = Sqlite.memcpy(mut buf.slice_mut(0, len), ptr, len)
+    }
+    buf.into_str() ?? ""
+}
+
+fn read_text(ptr: u64, len: u64) -> str needs { Sqlite } {
+    let buf = std.bytes.Bytes.with_capacity(len)
+    buf.resize(len, 0)
+    if ptr != 0 && len > 0 {
+        let _ = Sqlite.memcpy(mut buf.slice_mut(0, len), ptr, len)
+    }
+    buf.into_str() ?? ""
+}
+
+// Version of the linked (vendored, pinned) SQLite library.
+pub fn sqlite_version() -> str needs { Sqlite } {
+    read_cstr(Sqlite.libversion())
+}
+
+fn only_space_or_semicolon(s: str) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b != 32 && b != 9 && b != 10 && b != 13 && b != 59 { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn db_error(db: u64, context: str) -> str needs { Sqlite } {
+    let msg = read_cstr(Sqlite.errmsg(db))
+    if msg.is_empty() { context.clone() } else { "${context}: ${msg}" }
+}
+
+// Open a database file (created when absent) or ":memory:".
+// Returns the raw handle, or an error message. Pragmas applied on
+// every open: foreign keys enforced, 5s busy timeout, WAL journal
+// (a no-op for :memory:), synchronous NORMAL.
+fn sqlite_open(path: str) -> Result<u64, str> needs { Sqlite } {
+    let pi: u64 = 0
+    loop {
+        if pi >= path.len() { break }
+        if path.byte(pi) == 0 {
+            return .Err("database path contains a NUL byte")
+        }
+        pi = pi + 1
+    }
+    let raw: u64 = 0
+    let path_bytes = cbytes(path)
+    let rc = Sqlite.open(path_bytes, mut raw)
+    if rc != rc_ok() || raw == 0 {
+        let msg = if raw != 0 {
+            db_error(raw, "cannot open database ${path}")
+        } else {
+            "cannot open database ${path} (sqlite rc=${rc})"
+        }
+        if raw != 0 { let _ = Sqlite.close(raw) }
+        return .Err(msg)
+    }
+    let pragmas = [
+        "PRAGMA foreign_keys = ON",
+        "PRAGMA busy_timeout = 5000",
+        "PRAGMA journal_mode = WAL",
+        "PRAGMA synchronous = NORMAL",
+    ]
+    for pragma in pragmas {
+        let ran = sqlite_run(raw, Query.new(pragma, Vec.new<Value>()), false)
+        if ran is .Err(m) {
+            let _ = Sqlite.close(raw)
+            return .Err(m.clone())
+        }
+    }
+    .Ok(raw)
+}
+
+fn sqlite_close(db: u64) needs { Sqlite } {
+    if db != 0 { let _ = Sqlite.close(db) }
+}
+
+fn bind_params(stmt: u64, params: Vec<Value>) -> Result<bool, str> needs { Sqlite } {
+    let i: u64 = 0
+    for p in params {
+        i = i + 1
+        let idx = i.to_i32()
+        let rc = match p {
+            .Null => Sqlite.bind_null(stmt, idx),
+            .Bool(b) => Sqlite.bind_int64(stmt, idx, if b { 1 } else { 0 }),
+            .Int(n) => Sqlite.bind_int64(stmt, idx, n),
+            .Float(f) => Sqlite.bind_double(stmt, idx, f),
+            .Text(s) => {
+                let bytes: Vec<u8> = std.bytes.of_str(s)
+                Sqlite.bind_text(stmt, idx, bytes, bytes.len().to_i32(), transient())
+            },
+            .Blob(xs) => Sqlite.bind_blob(stmt, idx, xs, xs.len().to_i32(), transient()),
+        }
+        if rc != rc_ok() {
+            return .Err("bind of parameter ${i} failed (sqlite rc=${rc})")
+        }
+    }
+    .Ok(true)
+}
+
+fn column_value(stmt: u64, idx: i32) -> Value needs { Sqlite } {
+    let kind = Sqlite.column_type(stmt, idx)
+    if kind == 1 { return .Int(Sqlite.column_int64(stmt, idx)) }
+    if kind == 2 { return .Float(Sqlite.column_double(stmt, idx)) }
+    if kind == 3 {
+        let len = Sqlite.column_bytes(stmt, idx).to_u64()
+        return .Text(read_text(Sqlite.column_text(stmt, idx), len))
+    }
+    if kind == 4 {
+        let len = Sqlite.column_bytes(stmt, idx).to_u64()
+        return .Blob(read_bytes(Sqlite.column_blob(stmt, idx), len))
+    }
+    .Null
+}
+
+// Prepare, bind and step one statement. With collect=true every row
+// is returned; otherwise rows are drained and discarded (RETURNING
+// clauses included). Exactly one statement per Query: trailing SQL
+// after the first statement is an error, never silently dropped.
+fn sqlite_run(db: u64, q: Query, collect: bool) -> Result<SqliteOutcome, str> needs { Sqlite } {
+    if db == 0 { return .Err("database connection is closed") }
+    let sql_bytes = cbytes(q.sql)
+    // The tail pointer from prepare points into sql_bytes; pin the
+    // buffer until after the tail has been read below.
+    defer keep(sql_bytes)
+    let stmt: u64 = 0
+    let tail: u64 = 0
+    let rc = Sqlite.prepare(db, sql_bytes, -1, mut stmt, mut tail)
+    if rc != rc_ok() {
+        return .Err(db_error(db, "prepare failed"))
+    }
+    if stmt == 0 {
+        return .Err("empty SQL statement")
+    }
+    let rest = read_cstr(tail)
+    if !only_space_or_semicolon(rest) {
+        let _ = Sqlite.finalize(stmt)
+        return .Err("one statement per query; trailing SQL refused: ${rest}")
+    }
+    let bound = bind_params(stmt, q.params)
+    if bound is .Err(m) {
+        let _ = Sqlite.finalize(stmt)
+        return .Err(m.clone())
+    }
+    let rows = Vec.new<Row>()
+    let failure = ""
+    loop {
+        let step_rc = Sqlite.step(stmt)
+        if step_rc == rc_row() {
+            if collect {
+                let count = Sqlite.column_count(stmt)
+                let columns = Vec.new<str>()
+                let values = Vec.new<Value>()
+                let i: i32 = 0
+                loop {
+                    if i >= count { break }
+                    columns.push(read_cstr(Sqlite.column_name(stmt, i)))
+                    values.push(column_value(stmt, i))
+                    i = i + 1
+                }
+                rows.push(Row.new(columns, values))
+            }
+        } else if step_rc == rc_done() {
+            break
+        } else {
+            failure = db_error(db, "step failed")
+            break
+        }
+    }
+    let _ = Sqlite.finalize(stmt)
+    if !failure.is_empty() { return .Err(failure.clone()) }
+    .Ok(SqliteOutcome {
+        rows: rows,
+        rows_affected: Sqlite.changes(db).to_u64(),
+        last_insert_id: Sqlite.last_rowid(db),
+    })
+}
+
+pub struct SqliteOutcome {
+    rows: Vec<Row>
+    rows_affected: u64
+    last_insert_id: i64
+}

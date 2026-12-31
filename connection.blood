@@ -1,23 +1,20 @@
 namespace bloodstack_orm
 
-// Execution abstraction.
+// Execution.
 //
-// Blood's std has no SQLite driver, so this package generates SQL plus
-// bound parameters and hands both to a driver through Connection. A real
-// SQLite adapter is a small shim with exactly this contract:
+// Two drivers share one Connection API:
 //
-//   execute(query) -> prepare query.sql, bind query.params in order to
-//                     the "?" placeholders (see Query.bind_plan), step,
-//                     report rows affected + last insert rowid.
-//   query(query)   -> same binding, then read each row into Row.
+//   sqlite    — the real driver (sqlite.blood): a database file or
+//               ":memory:", opened with Connection.open. SQL is
+//               prepared and every parameter bound through the
+//               SQLite C API. This is the driver applications use.
+//   recording — records every query and returns queued results/rows,
+//               with fail_next() error injection. For unit tests of
+//               query generation without a database.
 //
-// The adapter must never format a param into the SQL text.
-//
-// Two drivers ship here so the whole stack is runnable and testable today:
-//   recording — records every query, returns queued results/rows.
-//   failing   — recording, plus fail_next() error injection.
-// Wiring a native driver means implementing the same two operations
-// against Connection's fields (history, depth, last_insert_id).
+// Running SQL carries `needs { Sqlite }` even on the recording
+// driver, so swapping drivers never changes a call site's effects.
+// The program root provides the service once: provide { Sqlite }.
 
 pub struct ExecResult {
     rows_affected: u64
@@ -30,6 +27,8 @@ pub fn ExecResult.new(rows_affected: u64, last_insert_id: i64) -> ExecResult {
 
 pub struct Connection {
     driver: str
+    db: u64
+    path: str
     history: Vec<Query>
     queued_results: Vec<ExecResult>
     result_pos: u64
@@ -43,6 +42,8 @@ pub struct Connection {
 pub fn Connection.recording() -> Connection {
     Connection {
         driver: "recording",
+        db: 0,
+        path: "",
         history: Vec.new<Query>(),
         queued_results: Vec.new<ExecResult>(),
         result_pos: 0,
@@ -53,6 +54,45 @@ pub fn Connection.recording() -> Connection {
         last_insert_id: 0,
     }
 }
+
+// Open a real SQLite database: a file path (created when absent)
+// or ":memory:". Foreign keys are enforced and the journal is WAL;
+// see sqlite_open in sqlite.blood for the full pragma set.
+pub fn Connection.open(path: str) -> Result<Connection, str> needs { Sqlite } {
+    let opened = sqlite_open(path)
+    match opened {
+        .Err(m) => .Err(m),
+        .Ok(handle) => .Ok(Connection {
+            driver: "sqlite",
+            db: handle,
+            path: path.clone(),
+            history: Vec.new<Query>(),
+            queued_results: Vec.new<ExecResult>(),
+            result_pos: 0,
+            queued_rows: Vec.new<Vec<Row>>(),
+            rows_pos: 0,
+            depth: 0,
+            fail_message: "",
+            last_insert_id: 0,
+        }),
+    }
+}
+
+// Close the database handle. Safe to call twice; a closed sqlite
+// connection refuses further queries with an error. The recording
+// driver has nothing to close.
+pub fn Connection.close(mut c: Connection) needs { Sqlite } {
+    if c.driver == "sqlite" && c.db != 0 {
+        sqlite_close(c.db)
+        c.db = 0
+    }
+}
+
+pub fn Connection.is_open(c: Connection) -> bool {
+    c.driver != "sqlite" || c.db != 0
+}
+
+pub fn Connection.path(c: Connection) -> str { c.path.clone() }
 
 pub fn Connection.driver_name(c: Connection) -> str { c.driver.clone() }
 pub fn Connection.in_transaction(c: Connection) -> bool { c.depth > 0 }
@@ -96,9 +136,19 @@ fn Connection.check(mut c: Connection, q: Query) -> Result<Query, str> {
     .Ok(q.clone())
 }
 
-pub fn Connection.execute(mut c: Connection, q: Query) -> Result<ExecResult, str> {
+pub fn Connection.execute(mut c: Connection, q: Query) -> Result<ExecResult, str> needs { Sqlite } {
     let checked = c.check(q)
     if checked is .Err(m) { return .Err(m) }
+    if c.driver == "sqlite" {
+        let ran = sqlite_run(c.db, q, false)
+        match ran {
+            .Err(m) => return .Err(m),
+            .Ok(outcome) => {
+                c.last_insert_id = outcome.last_insert_id
+                return .Ok(ExecResult.new(outcome.rows_affected, outcome.last_insert_id))
+            },
+        }
+    }
     if c.result_pos < c.queued_results.len() {
         let r = c.queued_results[c.result_pos].clone()
         c.result_pos = c.result_pos + 1
@@ -108,9 +158,19 @@ pub fn Connection.execute(mut c: Connection, q: Query) -> Result<ExecResult, str
     .Ok(ExecResult.new(1, c.last_insert_id))
 }
 
-pub fn Connection.query(mut c: Connection, q: Query) -> Result<Vec<Row>, str> {
+pub fn Connection.query(mut c: Connection, q: Query) -> Result<Vec<Row>, str> needs { Sqlite } {
     let checked = c.check(q)
     if checked is .Err(m) { return .Err(m) }
+    if c.driver == "sqlite" {
+        let ran = sqlite_run(c.db, q, true)
+        match ran {
+            .Err(m) => return .Err(m),
+            .Ok(outcome) => {
+                c.last_insert_id = outcome.last_insert_id
+                return .Ok(outcome.rows)
+            },
+        }
+    }
     if c.rows_pos < c.queued_rows.len() {
         let rows = c.queued_rows[c.rows_pos].clone()
         c.rows_pos = c.rows_pos + 1
@@ -119,7 +179,7 @@ pub fn Connection.query(mut c: Connection, q: Query) -> Result<Vec<Row>, str> {
     .Ok(Vec.new<Row>())
 }
 
-pub fn Connection.query_one(mut c: Connection, q: Query) -> Result<Option<Row>, str> {
+pub fn Connection.query_one(mut c: Connection, q: Query) -> Result<Option<Row>, str> needs { Sqlite } {
     let rows = c.query(q)
     match rows {
         .Err(m) => .Err(m),
@@ -128,7 +188,7 @@ pub fn Connection.query_one(mut c: Connection, q: Query) -> Result<Option<Row>, 
 }
 
 // Scalar helpers for COUNT(*) / EXISTS style queries.
-pub fn Connection.query_int(mut c: Connection, q: Query) -> Result<Option<i64>, str> {
+pub fn Connection.query_int(mut c: Connection, q: Query) -> Result<Option<i64>, str> needs { Sqlite } {
     let one = c.query_one(q)
     match one {
         .Err(m) => .Err(m),
@@ -148,14 +208,14 @@ pub fn Connection.query_int(mut c: Connection, q: Query) -> Result<Option<i64>, 
 
 fn plain_query(sql: str) -> Query { Query.new(sql, Vec.new<Value>()) }
 
-pub fn Connection.begin(mut c: Connection) -> Result<ExecResult, str> {
+pub fn Connection.begin(mut c: Connection) -> Result<ExecResult, str> needs { Sqlite } {
     let sql = if c.depth == 0 { "BEGIN" } else { "SAVEPOINT \"sp_${c.depth}\"" }
     let r = c.execute(plain_query(sql))
     if r is .Ok(_) { c.depth = c.depth + 1 }
     r
 }
 
-pub fn Connection.commit(mut c: Connection) -> Result<ExecResult, str> {
+pub fn Connection.commit(mut c: Connection) -> Result<ExecResult, str> needs { Sqlite } {
     if c.depth == 0 { return .Err("commit with no open transaction") }
     let sql = if c.depth == 1 { "COMMIT" } else { "RELEASE SAVEPOINT \"sp_${c.depth - 1}\"" }
     let r = c.execute(plain_query(sql))
@@ -163,7 +223,7 @@ pub fn Connection.commit(mut c: Connection) -> Result<ExecResult, str> {
     r
 }
 
-pub fn Connection.rollback(mut c: Connection) -> Result<ExecResult, str> {
+pub fn Connection.rollback(mut c: Connection) -> Result<ExecResult, str> needs { Sqlite } {
     if c.depth == 0 { return .Err("rollback with no open transaction") }
     if c.depth == 1 {
         let r = c.execute(plain_query("ROLLBACK"))
@@ -180,7 +240,7 @@ pub fn Connection.rollback(mut c: Connection) -> Result<ExecResult, str> {
 
 // Run a batch atomically: BEGIN, every query, COMMIT; on the first
 // failure, ROLLBACK and return that error. Returns total rows affected.
-pub fn Connection.run_in_transaction(mut c: Connection, queries: Vec<Query>) -> Result<u64, str> {
+pub fn Connection.run_in_transaction(mut c: Connection, queries: Vec<Query>) -> Result<u64, str> needs { Sqlite } {
     let begun = c.begin()
     if begun is .Err(m) { return .Err(m) }
     let total: u64 = 0

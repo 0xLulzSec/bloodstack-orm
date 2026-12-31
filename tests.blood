@@ -248,6 +248,7 @@ test "index and alter statements" {
 }
 
 test "connection recording execute and query" {
+    provide { Sqlite } {
     let conn = Connection.recording()
     conn.queue_result(1, 42)
     let q = insert_into("users").set("name", text("Ana")).build()
@@ -264,6 +265,7 @@ test "connection recording execute and query" {
     conn.queue_rows(rows)
     let n = conn.query_int(params_query(select("users").count_query()))
     assert n == .Ok(.Some(5))
+    }
 }
 
 fn params_query(r: Result<Query, str>) -> Query {
@@ -271,13 +273,16 @@ fn params_query(r: Result<Query, str>) -> Query {
 }
 
 test "connection rejects placeholder mismatch" {
+    provide { Sqlite } {
     let conn = Connection.recording()
     let bad = Query.new("DELETE FROM \"users\" WHERE \"id\" = ?", Vec.new<Value>())
     assert conn.execute(bad) is .Err(_)
     assert conn.history_len() == 0
+    }
 }
 
 test "transaction commit and nested savepoints" {
+    provide { Sqlite } {
     let conn = Connection.recording()
     assert conn.begin() is .Ok(_)
     assert conn.in_transaction()
@@ -294,9 +299,11 @@ test "transaction commit and nested savepoints" {
     assert conn.history_sql(4) == .Some("COMMIT")
     assert conn.commit() is .Err(_)
     assert conn.rollback() is .Err(_)
+    }
 }
 
 test "run in transaction rolls back on failure" {
+    provide { Sqlite } {
     let conn = Connection.recording()
     let batch = Vec.new<Query>()
     batch.push(params_query(insert_into("users").set("name", text("Ana")).build()))
@@ -319,6 +326,7 @@ test "run in transaction rolls back on failure" {
     assert failed is .Err(_)
     assert conn2.transaction_depth() == 1
     assert conn2.rollback() is .Ok(_)
+    }
 }
 
 test "migrator pending order and duplicates" {
@@ -339,6 +347,7 @@ test "migrator pending order and duplicates" {
 }
 
 test "migrator apply and rollback last" {
+    provide { Sqlite } {
     let create = params_query(create_table("users").column(id_column("id")).build(true))
     let drop = params_query(drop_table("users", true))
     let m = Migrator.new().add(
@@ -356,6 +365,7 @@ test "migrator apply and rollback last" {
     assert back == .Ok(.Some(1))
     assert conn.history_sql(5) == .Some("BEGIN")
     assert m.rollback_last(mut conn, Vec.new<i64>()) == .Ok(.None)
+    }
 }
 
 fn single_version(v: i64) -> Vec<i64> {
@@ -389,6 +399,7 @@ test "model fill guards mass assignment" {
 }
 
 test "model save insert then dirty-only update" {
+    provide { Sqlite } {
     let users = users_model().with_timestamps()
     let conn = Connection.recording()
     conn.queue_result(1, 42)
@@ -407,6 +418,7 @@ test "model save insert then dirty-only update" {
     assert sql_of(q) == "UPDATE \"users\" SET \"name\" = ? WHERE \"id\" = ?"
     r.set("name", text("Ana Maria"))
     assert r.dirty_columns().len() == 1
+    }
 }
 
 test "model update guards" {
@@ -428,6 +440,7 @@ test "model update guards" {
 }
 
 test "model find and all through connection" {
+    provide { Sqlite } {
     let users = users_model()
     let conn = Connection.recording()
     let cols = Vec.new<str>()
@@ -449,6 +462,7 @@ test "model find and all through connection" {
     conn.queue_rows(Vec.new<Row>())
     let none = users.find(mut conn, int(404))
     assert none is .Ok(_)
+    }
 }
 
 test "relations has many belongs to has one" {

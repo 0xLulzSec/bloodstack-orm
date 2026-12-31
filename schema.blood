@@ -342,7 +342,7 @@ pub fn Migrator.pending(m: Migrator, applied: Vec<i64>) -> Result<Vec<Migration>
 // with its schema_migrations record. Stops at the first failure (that
 // migration is rolled back; earlier ones stay applied). Returns the
 // versions applied by this call.
-pub fn Migrator.apply(m: Migrator, mut conn: Connection, applied: Vec<i64>) -> Result<Vec<i64>, str> {
+pub fn Migrator.apply(m: Migrator, mut conn: Connection, applied: Vec<i64>) -> Result<Vec<i64>, str> needs { Sqlite } {
     let ensured = conn.execute(Migrator.ensure_table_query())
     if ensured is .Err(msg) { return .Err(msg.clone()) }
     let pending = m.pending(applied)
@@ -362,7 +362,7 @@ pub fn Migrator.apply(m: Migrator, mut conn: Connection, applied: Vec<i64>) -> R
 
 // Roll back the highest applied migration (its down queries + removing
 // its record, atomically). Returns the version rolled back, if any.
-pub fn Migrator.rollback_last(m: Migrator, mut conn: Connection, applied: Vec<i64>) -> Result<Option<i64>, str> {
+pub fn Migrator.rollback_last(m: Migrator, mut conn: Connection, applied: Vec<i64>) -> Result<Option<i64>, str> needs { Sqlite } {
     if applied.is_empty() { return .Ok(.None) }
     let highest = applied[0]
     for v in applied { if v > highest { highest = v } }

@@ -1,6 +1,7 @@
 namespace bloodstack_orm
 
-// bloodstack-orm: SQLite query builder + model layer in pure Blood.
+// bloodstack-orm: SQLite query builder + model layer in Blood, with a
+// native FFI driver (sqlite.blood) executing against real database files.
 //
 // Security rule, enforced by construction: values are NEVER interpolated
 // into SQL text. Every value travels in Query.params and is bound by the

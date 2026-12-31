@@ -1,6 +1,16 @@
 Package {
     name: "bloodstack_orm"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "bloodstack_orm.main"
-    caps: [.Stdio]
+    caps: [.Stdio, .Fs]
+    ffi: Ffi {
+        symbols: ["sqlite3_*", "memcpy", "strlen"]
+        common: Link {
+            c_sources: ["vendor/sqlite3.c"]
+            include_dirs: ["vendor"]
+            c_flags: ["-DSQLITE_THREADSAFE=1", "-DSQLITE_OMIT_LOAD_EXTENSION"]
+        }
+        linux: Link { libs: ["pthread", "dl", "m"] }
+        macos: Link { libs: ["pthread", "dl", "m"] }
+    }
 }
