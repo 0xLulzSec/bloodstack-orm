@@ -1219,7 +1219,8 @@ test "diff r3 migration checksum drift types and down edit" {
 
 test "diff r3 connection queue history result exhaustion bounded" {
     provide { Sqlite } {
-        // No pool: connections are caller-owned and linear; opening
+        // Connections are caller-owned and linear (pool bounds are
+        // covered in pool_raw_tests.blood); opening
         // and closing many is the caller's budget, each close frees.
         let n: u64 = 0
         loop {

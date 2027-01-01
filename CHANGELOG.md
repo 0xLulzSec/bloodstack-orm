@@ -5,6 +5,35 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
+- Added: bounded `ConnectionPool` (`pool.blood`): max_size 1..64,
+  timeout_ms 1..60000 acquire deadline budget (caller-driven
+  waiting; no clock/sleep in the library), max_waiters 0..1024
+  queue bound, per-pool nonce; acquire past the bound is an
+  immediate backpressure refusal, foreign/stale/double release is
+  refused and its connection closed, release rolls open
+  transactions back and clears history before pooling (dirty
+  connections are discarded), and close refuses with leases
+  outstanding so leaks are explicit errors.
+- Added: parameterized raw SQL (`raw.blood`): `raw_query(sql,
+  params)` plus `execute_raw`/`query_raw` on `Connection` and
+  `PoolLease`. Developer-written structure only, every value bound
+  to an anonymous `?`; string/quoted-identifier/numeric literals,
+  interpolation markers, named/numbered parameters, comments,
+  multi-statement text, DDL/PRAGMA/ATTACH/VACUUM/transaction
+  keywords anywhere in the text, UPDATE/DELETE without WHERE,
+  non-ASCII/control characters and placeholder mismatch are all
+  refused fail-closed.
+- Integrated main v0.3.1 (Blood 0.0.29 toolchain pin, package
+  version) into hardening/qc-pass as a union: hardening fixes,
+  PostgreSQL client and pinned CI are kept, CI now installs
+  Blood 0.0.29 with its pinned checksum.
+
+## [0.3.1] - 2027-01-01
+
+### Changed
+
+- Workspace toolchain pin moved from Blood 0.0.28 to Blood 0.0.29; package patch version bumped for the 0.0.29 retest. SHA256SUMS regenerated (workflow file excluded; it is landed separately).
+
 - Added: PostgreSQL wire-protocol client (`postgres.blood`, pure
   Blood, no libpq/FFI): StartupMessage; cleartext (opt-in only),
   MD5 and SCRAM-SHA-256 authentication with server-signature

@@ -1,0 +1,317 @@
+namespace bloodstack_orm
+
+// Adversarial tests for the bounded pool and parameterized raw
+// SQL: every bound has a test that the bad input/state is refused,
+// not merely that the good path works.
+
+fn pr_query(r: Result<Query, str>) -> Query {
+    match r { .Ok(q) => q.clone(), .Err(_) => query_make("SELECT ?", pr_params(int(1))) }
+}
+
+fn pr_params(v: Value) -> Vec<Value> {
+    let out = Vec.new<Value>()
+    out.push(v.clone())
+    out
+}
+
+fn pr_pool(path: str, max_size: u64, nonce: u64) -> ConnectionPool {
+    match ConnectionPool.new(path, max_size, 1000, 4, nonce) {
+        .Ok(p) => move p,
+        .Err(m) => {
+            assert m.is_empty()
+            match ConnectionPool.new(":memory:", 1, 1000, 4, 1) {
+                .Ok(p) => move p,
+                .Err(_) => move pr_pool(path, max_size, nonce),
+            }
+        },
+    }
+}
+
+fn pr_acquire(move p: ConnectionPool) -> (ConnectionPool, PoolLease) needs { Sqlite } {
+    let (p2, result) = p.acquire()
+    match result {
+        .Ok(lease) => (p2, move lease),
+        .Err(m) => {
+            assert m.is_empty()
+            pr_acquire(p2)
+        },
+    }
+}
+
+fn pr_release(move p: ConnectionPool, move lease: PoolLease) -> ConnectionPool needs { Sqlite } {
+    let (p2, result) = p.release(move lease)
+    assert result is .Ok(_)
+    p2
+}
+
+fn pr_close(move p: ConnectionPool) needs { Sqlite } {
+    let (p2, result) = p.close()
+    assert result is .Ok(_)
+    p2.force_close()
+}
+
+fn pr_config_err(path: str, max_size: u64, timeout_ms: u64, max_waiters: u64, nonce: u64) -> bool needs { Sqlite } {
+    match ConnectionPool.new(path, max_size, timeout_ms, max_waiters, nonce) {
+        .Err(_) => true,
+        .Ok(pool) => { pool.force_close(); false },
+    }
+}
+
+fn pr_lease_err(move result: Result<PoolLease, str>) -> bool needs { Sqlite } {
+    match move result {
+        .Err(_) => true,
+        .Ok(lease) => { lease.discard(); false },
+    }
+}
+
+fn pr_fresh_items(mut lease: PoolLease) needs { Sqlite } {
+    let _ = lease.execute(pr_query(drop_table("items", true)))
+    let create = create_table("items")
+        .column(id_column("id").autoincrement())
+        .column(text_column("name").not_null())
+        .column(int_column("qty"))
+        .build(false)
+    let made = lease.execute(pr_query(create))
+    assert made is .Ok(_)
+}
+
+test "pool config bounds fail closed" {
+    provide { Sqlite } {
+        assert pr_config_err("", 1, 1000, 4, 1)
+        assert pr_config_err(":memory:", 0, 1000, 4, 1)
+        assert pr_config_err(":memory:", max_pool_size() + 1, 1000, 4, 1)
+        assert !pr_config_err(":memory:", max_pool_size(), 1000, 4, 1)
+        assert pr_config_err(":memory:", 1, 0, 4, 1)
+        assert pr_config_err(":memory:", 1, max_pool_timeout_ms() + 1, 4, 1)
+        assert pr_config_err(":memory:", 1, 1000, max_pool_waiters() + 1, 1)
+        assert pr_config_err(":memory:", 1, 1000, 4, 0)
+        assert pr_config_err("bad\u{0}path", 1, 1000, 4, 1)
+        let pool = pr_pool(":memory:", 1, 101)
+        pr_close(pool)
+    }
+}
+
+test "pool bounded acquire backpressure and reuse" {
+    provide { Sqlite } {
+        let path = "/tmp/bloodstack-orm-test-pool.db"
+        let pool = pr_pool(path, 2, 102)
+        let (pool, a) = pr_acquire(pool)
+        pr_fresh_items(mut a)
+        let (pool, b) = pr_acquire(pool)
+        assert pool.outstanding_count() == 2
+        assert pool.total_count() == 2
+        // Third acquire past max_size: immediate backpressure.
+        let (pool, third) = pool.acquire()
+        assert pr_lease_err(third)
+        assert pool.rejected_count() == 1
+        assert pool.total_count() == 2
+        // Release one, acquire reuses the idle connection.
+        let pool = pr_release(pool, a)
+        assert pool.idle_count() == 1
+        let (pool, c) = pr_acquire(pool)
+        assert c.lease_id() > b.lease_id()
+        let rows = c.query(pr_query(select("items").count_query()))
+        assert rows is .Ok(_)
+        let pool = pr_release(pool, b)
+        let pool = pr_release(pool, c)
+        assert pool.acquired_count() == 3
+        assert pool.released_count() == 3
+        assert pool.outstanding_count() == 0
+        pr_close(pool)
+    }
+}
+
+test "pool acquire timeout and waiter queue bounds" {
+    provide { Sqlite } {
+        let pool = pr_pool("/tmp/bloodstack-orm-test-pool-timeout.db", 1, 103)
+        let (pool, a) = pr_acquire(pool)
+        // Waited past the deadline budget: timeout, counted.
+        let (pool, late) = pool.acquire_waited(1000, 1)
+        match late {
+            .Err(m) => assert m.contains("timed out"),
+            .Ok(lease) => { lease.discard(); assert false },
+        }
+        assert pool.timed_out_count() == 1
+        // Waiter queue past max_waiters: queue-full backpressure.
+        let (pool, queued) = pool.acquire_waited(10, 5)
+        match queued {
+            .Err(m) => assert m.contains("waiter queue full"),
+            .Ok(lease) => { lease.discard(); assert false },
+        }
+        // Within budget and queue: still exhausted, would-block.
+        let (pool, blocked) = pool.acquire_waited(10, 1)
+        assert pr_lease_err(blocked)
+        assert pool.total_count() == 1
+        let pool = pr_release(pool, a)
+        let (pool, again) = pool.acquire_waited(10, 1)
+        match again {
+            .Ok(lease) => {
+                let pool2 = pr_release(pool, lease)
+                pr_close(pool2)
+            },
+            .Err(m) => { assert m.is_empty(); pr_close(pool) },
+        }
+    }
+}
+
+test "pool leak close refused and foreign release rejected" {
+    provide { Sqlite } {
+        let pool = pr_pool("/tmp/bloodstack-orm-test-pool-leak.db", 2, 104)
+        let other = pr_pool("/tmp/bloodstack-orm-test-pool-other.db", 1, 105)
+        let (pool, a) = pr_acquire(pool)
+        // Close with an outstanding lease is a refused leak.
+        let (pool, closed) = pool.close()
+        match closed {
+            .Err(m) => assert m.contains("leak"),
+            .Ok(_) => assert false,
+        }
+        assert !pool.is_closed()
+        // Releasing to a foreign pool is refused and not pooled;
+        // the issuing pool still counts the lease outstanding.
+        let (other, foreign) = other.release(a)
+        assert foreign is .Err(_)
+        assert other.idle_count() == 0
+        assert pool.outstanding_count() == 1
+        let (pool, still) = pool.close()
+        assert still is .Err(_)
+        pool.force_close()
+        pr_close(other)
+    }
+}
+
+test "pool release rolls back open transaction" {
+    provide { Sqlite } {
+        let pool = pr_pool("/tmp/bloodstack-orm-test-pool-tx.db", 1, 106)
+        let (pool, a) = pr_acquire(pool)
+        pr_fresh_items(mut a)
+        assert a.begin() is .Ok(_)
+        let inserted = a.execute(pr_query(
+            insert_into("items").set("name", text("ghost")).set("qty", int(1)).build()))
+        assert inserted is .Ok(_)
+        assert a.in_transaction()
+        // Released mid-transaction: rolled back before pooling.
+        let pool = pr_release(pool, a)
+        let (pool, b) = pr_acquire(pool)
+        assert !b.in_transaction()
+        match b.query_int(pr_query(select("items").count_query())) {
+            .Ok(.Some(n)) => assert n == 0,
+            _ => assert false,
+        }
+        let pool = pr_release(pool, b)
+        pr_close(pool)
+    }
+}
+
+test "pool closed acquire refused release closes" {
+    provide { Sqlite } {
+        let pool = pr_pool("/tmp/bloodstack-orm-test-pool-closed.db", 1, 107)
+        let (pool, a) = pr_acquire(pool)
+        let pool = pr_release(pool, a)
+        let (pool, closed) = pool.close()
+        assert closed is .Ok(_)
+        assert pool.is_closed()
+        let (pool, refused) = pool.acquire()
+        assert pr_lease_err(refused)
+        pool.force_close()
+    }
+}
+
+test "raw sql parameterized shapes accepted" {
+    let q = raw_query("SELECT id, name FROM items WHERE qty > ? ORDER BY id LIMIT ?", pr_params(int(1)))
+    // One param for two placeholders is a mismatch.
+    assert q is .Err(_)
+    let two = Vec.new<Value>()
+    two.push(int(1))
+    two.push(int(10))
+    match raw_query("SELECT id, name FROM items WHERE qty > ? ORDER BY id LIMIT ?", two) {
+        .Ok(query) => {
+            assert query.params().len() == 2
+            assert query.placeholder_count() == 2
+        },
+        .Err(m) => assert m.is_empty(),
+    }
+    assert raw_query("INSERT INTO items (name, qty) VALUES (?, ?)", two) is .Ok(_)
+    assert raw_query("UPDATE items SET qty = ? WHERE id = ?", two) is .Ok(_)
+    assert raw_query("DELETE FROM items WHERE id = ?", pr_params(int(1))) is .Ok(_)
+    assert raw_query("WITH big AS (SELECT id FROM items WHERE qty > ?) SELECT id FROM big", pr_params(int(1))) is .Ok(_)
+    assert raw_query("SELECT id FROM items WHERE name IS NULL", Vec.new<Value>()) is .Ok(_)
+    assert raw_query("SELECT id FROM items WHERE id = ?;", pr_params(int(1))) is .Ok(_)
+    assert raw_query("select id from items where id = ?", pr_params(int(1))) is .Ok(_)
+}
+
+test "raw sql interpolation and literals refused" {
+    let one = pr_params(text("x"))
+    assert raw_query("SELECT id FROM items WHERE name = 'x'", Vec.new<Value>()) is .Err(_)
+    assert raw_query("SELECT id FROM items WHERE name = ?", one) is .Ok(_)
+    assert raw_query("SELECT id FROM items WHERE qty = 5", Vec.new<Value>()) is .Err(_)
+    assert raw_query("SELECT id FROM items WHERE qty > .5", Vec.new<Value>()) is .Err(_)
+    assert raw_query("SELECT \"id\" FROM items", Vec.new<Value>()) is .Err(_)
+    assert raw_query("SELECT `id` FROM items", Vec.new<Value>()) is .Err(_)
+    assert raw_query("SELECT [id] FROM items", Vec.new<Value>()) is .Err(_)
+    assert raw_query("SELECT id FROM items WHERE name = \u{24}{name}", Vec.new<Value>()) is .Err(_)
+    assert raw_query("SELECT id FROM items WHERE id = :id", one) is .Err(_)
+    assert raw_query("SELECT id FROM items WHERE id = @id", one) is .Err(_)
+    assert raw_query("SELECT id FROM items WHERE id = ?1", one) is .Err(_)
+    assert raw_query("SELECT id FROM items WHERE id = ??", one) is .Err(_)
+    assert raw_query("SELECT id FROM items WHERE admin = TRUE", Vec.new<Value>()) is .Err(_)
+    assert raw_query("SELECT sqlite_version()", Vec.new<Value>()) is .Err(_)
+    assert raw_query("SELECT id FROM items WHERE name = ?\\", one) is .Err(_)
+}
+
+test "raw sql multi statement and comment smuggling refused" {
+    let one = pr_params(int(1))
+    assert raw_query("SELECT id FROM items; DROP TABLE items", Vec.new<Value>()) is .Err(_)
+    assert raw_query("SELECT id FROM items WHERE id = ?; DELETE FROM items WHERE id = ?", one) is .Err(_)
+    assert raw_query("SELECT id FROM items;;", Vec.new<Value>()) is .Err(_)
+    assert raw_query("SELECT id FROM items -- WHERE id = 1", Vec.new<Value>()) is .Err(_)
+    assert raw_query("SELECT id /* hidden */ FROM items", Vec.new<Value>()) is .Err(_)
+    assert raw_query("SELECT id FROM items WHERE id = ? -- tail", one) is .Err(_)
+    assert raw_query("/* lead */ SELECT id FROM items", Vec.new<Value>()) is .Err(_)
+    assert raw_query("SELECT id FROM items WHERE id = ?\u{0}", one) is .Err(_)
+    assert raw_query("", Vec.new<Value>()) is .Err(_)
+    assert raw_query("   ;  ", Vec.new<Value>()) is .Err(_)
+}
+
+test "raw sql dangerous verbs and unguarded writes refused" {
+    let one = pr_params(int(1))
+    assert raw_query("DROP TABLE items", Vec.new<Value>()) is .Err(_)
+    assert raw_query("CREATE TABLE x (id INTEGER)", Vec.new<Value>()) is .Err(_)
+    assert raw_query("PRAGMA user_version", Vec.new<Value>()) is .Err(_)
+    assert raw_query("ATTACH ? AS other", pr_params(text("/tmp/x.db"))) is .Err(_)
+    assert raw_query("VACUUM", Vec.new<Value>()) is .Err(_)
+    assert raw_query("BEGIN", Vec.new<Value>()) is .Err(_)
+    assert raw_query("WITH x AS (SELECT id FROM items) DELETE FROM items", Vec.new<Value>()) is .Err(_)
+    assert raw_query("WITH x AS (SELECT id FROM items) DELETE FROM items WHERE id = ?", one) is .Ok(_)
+    assert raw_query("UPDATE items SET qty = ?", one) is .Err(_)
+    assert raw_query("DELETE FROM items", Vec.new<Value>()) is .Err(_)
+    assert raw_query("SELECT load_extension(?)", pr_params(text("evil.so"))) is .Err(_)
+    assert raw_query("EXPLAIN SELECT id FROM items", Vec.new<Value>()) is .Err(_)
+}
+
+test "raw sql executes bound values only" {
+    provide { Sqlite } {
+        let pool = pr_pool("/tmp/bloodstack-orm-test-raw.db", 1, 108)
+        let (pool, a) = pr_acquire(pool)
+        pr_fresh_items(mut a)
+        let evil = "x'; DROP TABLE items; --"
+        let params = Vec.new<Value>()
+        params.push(text(evil))
+        params.push(int(3))
+        assert a.execute_raw("INSERT INTO items (name, qty) VALUES (?, ?)", params) is .Ok(_)
+        match a.query_raw("SELECT name FROM items WHERE qty = ?", pr_params(int(3))) {
+            .Ok(rows) => {
+                assert rows.len() == 1
+                assert rows[0].text("name") == .Some(evil)
+            },
+            .Err(m) => assert m.is_empty(),
+        }
+        // The table survived: the payload was data, never SQL.
+        match a.query_int(pr_query(select("items").count_query())) {
+            .Ok(.Some(n)) => assert n == 1,
+            _ => assert false,
+        }
+        assert a.execute_raw("DELETE FROM items WHERE name = 'x'", Vec.new<Value>()) is .Err(_)
+        let pool = pr_release(pool, a)
+        pr_close(pool)
+    }
+}

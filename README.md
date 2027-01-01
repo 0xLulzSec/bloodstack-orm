@@ -31,16 +31,19 @@ let q = select("users").where_eq("name", text("x'; DROP TABLE users; --")).build
 // q.params() == [Text("x'; DROP TABLE users; --")]
 ```
 
-There is no raw-SQL escape hatch. `Query` is opaque: its fields and its
+The only raw-SQL escape hatch is `raw_query(sql, params)` (see
+"Parameterized raw SQL" below): developer-written statement
+structure with every value bound to an anonymous `?`, validated
+fail-closed. `Query` itself is opaque: its fields and its
 constructor are private to this package, and the `Sqlite` FFI service
 is private too: no consumer may name it, provide it, or call it. The
 only wiring a consumer uses is the public layer, provided once at the
 program root as `provide { bloodstack_orm.SqliteLive }` (helper
 functions name `bloodstack_orm.SqliteLive` in `needs`). Builders in
-this package are the only source of
-`Query` values, and every builder emits parameterized SQL. Schema shapes
+this package and `raw_query` are the only sources of
+`Query` values, and both emit parameterized SQL only. Schema shapes
 the builders cannot express (composite keys, check constraints, triggers,
-views) are out of scope rather than a reason to reopen that door.
+views) stay out of scope: `raw_query` refuses DDL too.
 
 Identifiers cannot be bound as parameters in SQLite, so they are
 validated and double-quoted. A single identifier matches
@@ -71,7 +74,7 @@ are not insert columns.
 
 ## Install
 
-No release tag exists yet for this package (local development version 0.2.0), so there is no pinned `blood pkg add github:…@vX.Y.Z` install to copy today, and short names resolve only for Blood's first-party packages. Clone the repository next to your project and vendor it as a path dependency in `package.blood`. Because the driver uses FFI, the dependency needs FFI access granted:
+No release tag exists yet for this package (local development version 0.3.1), so there is no pinned `blood pkg add github:…@vX.Y.Z` install to copy today, and short names resolve only for Blood's first-party packages. Clone the repository next to your project and vendor it as a path dependency in `package.blood`. Because the driver uses FFI, the dependency needs FFI access granted:
 
 ```blood
 Dep { name: "bloodstack_orm", source: .Path { path: "../bloodstack-orm" }, caps: [], allow_ffi: true }
@@ -85,7 +88,7 @@ toolchain):
 ```blood
 Workspace {
     members: ["app", "bloodstack-orm"]
-    toolchain: "0.0.28"
+    toolchain: "0.0.29"
 }
 ```
 
@@ -391,6 +394,53 @@ conn.run_in_transaction(batch)   // BEGIN, all queries, COMMIT;
                                  // first failure rolls everything back
 ```
 
+## Connection pool and parameterized raw SQL
+
+`ConnectionPool` is a bounded, linear pool over one database path:
+`ConnectionPool.new(path, max_size, timeout_ms, max_waiters, nonce)`
+with `max_size` 1..64, `timeout_ms` 1..60000, `max_waiters`
+0..1024 and a distinct nonzero `nonce` per pool (plus
+`new_readonly`). `acquire()` returns `(pool, Result<PoolLease, str>)`;
+past `max_size` it refuses at once (backpressure, counted in
+`rejected_count()`, nothing queued unboundedly). Waiting is
+caller-driven — this package reads no clock and never sleeps
+(`caps: []`), and a linear pool has one owner, so retry
+`acquire_waited(waited_ms, waiters)`: at or past `timeout_ms` it
+refuses as a timeout, past `max_waiters` as queue-full. A
+`PoolLease` wraps its connection (execute/query/begin/commit/
+rollback, plus the raw variants below); the connection cannot be
+extracted, so double-release and use-after-release are compile
+errors. `release(lease)` additionally refuses a foreign or stale
+lease at runtime and closes its connection instead of pooling it,
+rolls an open transaction back to depth 0 and clears history
+before pooling (a connection that cannot be sanitized is discarded,
+never handed out dirty), and `close()` refuses while leases are
+outstanding so a leak is an explicit error (`force_close()` plus
+`PoolLease.discard()` is the explicit abandon path). Stats:
+`idle_count` / `outstanding_count` / `total_count` /
+`acquired_count` / `released_count` / `rejected_count` /
+`timed_out_count` / `discarded_count`. A `":memory:"` pool gives
+each connection a private database; use a file path to share state.
+
+`raw_query(sql, params)` is the one escape hatch, for statement
+shapes the builders cannot express. The SQL text is
+developer-written structure; every value binds to an anonymous
+`?`. Refused fail-closed, before a `Query` exists: string,
+quoted-identifier and numeric literals (bind values, write
+identifiers plain); interpolation markers and named/numbered
+parameters; comments anywhere (`--`, `/* */`); multi-statement
+text (`;` only as a single trailing terminator, stripped); any
+verb other than SELECT/INSERT/UPDATE/DELETE/REPLACE (optionally
+WITH), with DDL/PRAGMA/ATTACH/VACUUM/transaction-control keywords
+refused anywhere in the text; UPDATE/DELETE without WHERE;
+non-ASCII and control characters; placeholder/parameter count
+mismatch. `Connection.execute_raw` / `query_raw` and the
+`PoolLease` equivalents run it through the same driver, which
+re-checks the prepared statement's parameter count. The SQL text
+must still come from the developer, never from untrusted input —
+shape validation cannot tell a developer-written SELECT from an
+attacker-written one; untrusted values belong in `params`.
+
 ## PostgreSQL wire client
 
 `postgres.blood` is a PostgreSQL frontend/backend protocol 3.0
@@ -478,9 +528,12 @@ and will be cited here with its SHA.
 
 ## Limits
 
-- The ORM layer is SQLite only, one connection per `Connection`;
-  there is no pool. Open one connection per thread or guard a
-  shared one yourself. The PostgreSQL wire client is driver-level
+- The ORM layer is SQLite only. `ConnectionPool` bounds reuse of
+  connections to one path, but it is a linear single-owner value,
+  not a shared concurrent pool: it does not hand connections
+  across threads, and acquire waiting is caller-driven against
+  the `timeout_ms` budget (no internal clock or sleep). Open one
+  pool or connection per thread. The PostgreSQL wire client is driver-level
   only (see its section above for its own limits, notably no TLS).
 - The vendored amalgamation adds roughly 9 MB of C source to the
   package and is compiled on each fresh build. Linux and macOS link
@@ -504,10 +557,13 @@ and will be cited here with its SHA.
   10000 migrations. `Model.all` and relation queries apply the 10000
   row cap; use `all_limited` or `paginate` for explicit paging.
 - Schema changes beyond the builder helpers (composite keys, check
-  constraints, triggers, views) are not expressible: there is no
-  caller-supplied SQL text anywhere in the public API.
+  constraints, triggers, views) are not expressible: `raw_query`
+  refuses DDL, literals and comments, so it is not a schema
+  escape hatch.
 
 ## License
 
-MIT — see `LICENSE`. The vendored SQLite amalgamation in `vendor/`
+MIT (`SPDX-License-Identifier: MIT`; see [LICENSE](LICENSE) and
+[NOTICE](NOTICE)) for this package's own code; the MIT license does
+not cover `vendor/`. The vendored SQLite amalgamation in `vendor/`
 is public domain; see `vendor/README.md`.

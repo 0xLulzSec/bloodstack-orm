@@ -17,8 +17,9 @@ security audit of your own code.
 
 **Do not open a public issue for a security vulnerability.**
 
-Report it privately through GitHub private vulnerability reporting
-for this repository:
+Report it privately by email to
+<anonymous@rebirth666.com>, or through GitHub private
+vulnerability reporting for this repository:
 <https://github.com/0xLulzSec/bloodstack-orm/security/advisories/new>
 
 A useful report includes:
@@ -90,7 +91,14 @@ Targets for an independently maintained project, not an SLA:
   caller explicitly opts in. Use a trusted network or a tunnel.
 
 Values reach SQLite and PostgreSQL as bound parameters (PostgreSQL
-parameters travel in Bind, never spliced into the Parse SQL); identifiers (tables,
+parameters travel in Bind, never spliced into the Parse SQL). The
+`raw_query` escape hatch accepts developer-written statement
+structure only: literals, quoted identifiers, comments,
+multi-statement text, DDL/PRAGMA/ATTACH and unguarded
+UPDATE/DELETE are refused, and every value binds to an anonymous
+`?`. `ConnectionPool` is bounded (max_size/timeout/waiters) and
+refuses foreign/stale lease release and close-with-leak.
+Identifiers (tables,
 columns, sort keys) must come from the caller's own schema/allowlist,
 never from untrusted input spliced into SQL. A database file is
 untrusted input: open only files whose provenance the caller accepts,

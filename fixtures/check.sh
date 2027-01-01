@@ -28,7 +28,7 @@ for kind in compile-fail compile-pass; do
     cat > "$ws/workspace.blood" <<'EOF'
 Workspace {
     members: ["bloodstack_orm", "consumer"]
-    toolchain: "0.0.28"
+    toolchain: "0.0.29"
 }
 EOF
     if (cd "$ws/consumer" && "$blood" check > "$ws/check.log" 2>&1); then
