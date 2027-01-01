@@ -1,0 +1,1475 @@
+namespace bloodstack_orm
+
+// PostgreSQL wire protocol (frontend/backend protocol 3.0), pure
+// Blood over std.sys.Net. No FFI, no libpq.
+//
+// Implemented:
+//   StartupMessage; Authentication cleartext (opt-in only), MD5,
+//   and SCRAM-SHA-256 (RFC 5802/7677, PBKDF2-HMAC-SHA-256 via
+//   std.crypto, server signature verified); ParameterStatus,
+//   BackendKeyData, NoticeResponse, NotificationResponse (skipped),
+//   ReadyForQuery transaction status.
+//   Simple Query (multiple result sets) and the extended protocol
+//   Parse/Bind/Describe(portal)/Execute/Sync with parameters bound
+//   out of band: parameter bytes never enter the SQL text, so a
+//   value cannot change the statement (anti-injection by
+//   construction, the same rule as the SQLite driver).
+//   RowDescription/DataRow decoding for the common types (bool,
+//   int2/4/8, float4/8, bytea, text/varchar/char/name, and
+//   uuid/json/date/time/timestamp/numeric as text -- Value has no
+//   decimal or timestamp variant, so those stay exact text rather
+//   than lossy floats). Unknown OIDs decode as text when valid
+//   UTF-8, else as blob.
+//   ErrorResponse decoded to "PG <sqlstate>: <message>" and the
+//   stream resynchronised to ReadyForQuery, so the connection
+//   stays usable after a server error.
+//   CancelRequest message builder + pg_cancel().
+//
+// Fail-closed framing: the length word is validated against a cap
+// (default 16 MiB, configurable 4 KiB..256 MiB) BEFORE the body is
+// read or allocated; a lying length (< 4, over cap), a truncated
+// message, an unknown message type, COPY, or a malformed payload
+// marks the connection broken and every later operation errors.
+// There is no resynchronisation guesswork on a desynced stream.
+//
+// Honest limits: no TLS (SSLRequest is never sent; cleartext
+// password auth is therefore refused unless the caller explicitly
+// opts in, and even SCRAM/MD5 run over plaintext TCP -- use a
+// trusted network or a tunnel); no COPY, no LISTEN/NOTIFY delivery
+// (notifications are parsed and dropped), no named prepared
+// statements or portals (unnamed per call), no pipelining, no
+// connect/read timeout (blocking sockets), no SASLprep (passwords
+// are used as raw UTF-8, matching PostgreSQL for ASCII), result
+// values arrive in text format (parameters: text except bytea,
+// which is binary).
+
+pub struct PgConfig {
+    pub host: str
+    pub port: u16
+    pub user: str
+    pub password: str
+    pub database: str
+    pub application_name: str
+    pub max_message_bytes: u64
+    pub allow_cleartext_password: bool
+}
+
+pub fn PgConfig.new(host: str, user: str, password: str, database: str) -> PgConfig {
+    PgConfig {
+        host: host.clone(),
+        port: 5432,
+        user: user.clone(),
+        password: password.clone(),
+        database: database.clone(),
+        application_name: "bloodstack-orm",
+        max_message_bytes: 16777216,
+        allow_cleartext_password: false,
+    }
+}
+
+pub struct PgColumn {
+    pub name: str
+    pub type_oid: u64
+    pub format: u64
+}
+
+pub struct PgResult {
+    pub columns: Vec<str>
+    pub rows: Vec<Row>
+    pub command_tag: str
+    pub rows_affected: u64
+}
+
+pub linear struct PgConnection {
+    priv fd: std.os.Fd
+    priv buf: Vec<u8>
+    priv pos: u64
+    priv max_msg: u64
+    priv params: Vec<str>
+    priv backend_pid: i64
+    priv backend_key: i64
+    priv tx_status: str
+    priv last_notice: str
+    priv broken: bool
+}
+
+// ---------- byte helpers (arithmetic only, no slicing tricks) ----------
+
+priv fn pg_push_u16be(mut out: Vec<u8>, v: u64) {
+    out.push((v / 256 % 256).to_u8())
+    out.push((v % 256).to_u8())
+}
+
+priv fn pg_push_u32be(mut out: Vec<u8>, v: u64) {
+    out.push((v / 16777216 % 256).to_u8())
+    out.push((v / 65536 % 256).to_u8())
+    out.push((v / 256 % 256).to_u8())
+    out.push((v % 256).to_u8())
+}
+
+priv fn pg_push_i32be(mut out: Vec<u8>, v: i64) {
+    if v < 0 {
+        pg_push_u32be(mut out, (v + 4294967296).to_u64())
+    } else {
+        pg_push_u32be(mut out, v.to_u64())
+    }
+}
+
+priv fn pg_push_cstr(mut out: Vec<u8>, s: str) {
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        out.push(s.byte(i))
+        i = i + 1
+    }
+    out.push(0)
+}
+
+priv fn pg_push_bytes(mut out: Vec<u8>, bs: Vec<u8>) {
+    for b in bs { out.push(b) }
+}
+
+// One frontend message: type byte, Int32 length (including itself,
+// excluding the type byte), body.
+priv fn pg_message(type_byte: u8, body: Vec<u8>) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push(type_byte)
+    pg_push_u32be(mut out, body.len() + 4)
+    pg_push_bytes(mut out, body)
+    out
+}
+
+priv fn pg_has_nul(s: str) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        if s.byte(i) == 0 { return true }
+        i = i + 1
+    }
+    false
+}
+
+priv fn pg_config_error(cfg: PgConfig) -> str {
+    if cfg.host.is_empty() || cfg.host.len() > 255 || pg_has_nul(cfg.host) {
+        return "postgres: invalid host"
+    }
+    if cfg.port == 0 { return "postgres: invalid port" }
+    if cfg.user.is_empty() || cfg.user.len() > 128 || pg_has_nul(cfg.user) {
+        return "postgres: invalid user"
+    }
+    if cfg.password.len() > 4096 || pg_has_nul(cfg.password) {
+        return "postgres: invalid password"
+    }
+    if cfg.database.len() > 128 || pg_has_nul(cfg.database) {
+        return "postgres: invalid database"
+    }
+    if cfg.application_name.len() > 128 || pg_has_nul(cfg.application_name) {
+        return "postgres: invalid application_name"
+    }
+    if cfg.max_message_bytes < 4096 || cfg.max_message_bytes > 268435456 {
+        return "postgres: max_message_bytes out of range 4096..268435456"
+    }
+    ""
+}
+
+// ---------- frontend message builders (pure, unit-tested) ----------
+
+pub fn pg_startup_message(cfg: PgConfig) -> Result<Vec<u8>, str> {
+    let err = pg_config_error(cfg)
+    if !err.is_empty() { return .Err(err) }
+    let body = Vec.new<u8>()
+    pg_push_u32be(mut body, 196608)
+    pg_push_cstr(mut body, "user")
+    pg_push_cstr(mut body, cfg.user)
+    if !cfg.database.is_empty() {
+        pg_push_cstr(mut body, "database")
+        pg_push_cstr(mut body, cfg.database)
+    }
+    if !cfg.application_name.is_empty() {
+        pg_push_cstr(mut body, "application_name")
+        pg_push_cstr(mut body, cfg.application_name)
+    }
+    pg_push_cstr(mut body, "client_encoding")
+    pg_push_cstr(mut body, "UTF8")
+    body.push(0)
+    // PostgreSQL refuses startup packets over 10000 bytes.
+    if body.len() + 4 > 10000 {
+        return .Err("postgres: startup message too large")
+    }
+    let out = Vec.new<u8>()
+    pg_push_u32be(mut out, body.len() + 4)
+    pg_push_bytes(mut out, body)
+    .Ok(out)
+}
+
+pub fn pg_cancel_message(backend_pid: i64, backend_key: i64) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    pg_push_u32be(mut out, 16)
+    pg_push_u32be(mut out, 80877102)
+    pg_push_i32be(mut out, backend_pid)
+    pg_push_i32be(mut out, backend_key)
+    out
+}
+
+pub fn pg_simple_query_message(sql: str) -> Result<Vec<u8>, str> {
+    if sql.is_empty() { return .Err("postgres: empty query") }
+    if sql.len() > max_sql_bytes() { return .Err("postgres: query too large") }
+    if pg_has_nul(sql) { return .Err("postgres: query contains NUL") }
+    let body = Vec.new<u8>()
+    pg_push_cstr(mut body, sql)
+    .Ok(pg_message(81, body))
+}
+
+// Parameter type OID declared in Parse. Text is left unspecified
+// (0) so the server infers it from context (varchar, uuid, date,
+// ...); the typed scalars declare their OID so SELECT $1 keeps its
+// type; bytea declares 17 and travels binary.
+priv fn pg_param_oid(v: Value) -> u64 {
+    match v {
+        .Null => 0,
+        .Bool(_) => 16,
+        .Int(_) => 20,
+        .Float(_) => 701,
+        .Text(_) => 0,
+        .Blob(_) => 17,
+    }
+}
+
+priv fn pg_param_format(v: Value) -> u64 {
+    match v { .Blob(_) => 1, _ => 0 }
+}
+
+priv fn pg_float_text(f: f64) -> str {
+    if std.f64.is_nan(f) { return "NaN" }
+    if std.f64.is_infinite(f) {
+        if f > 0.0 { return "Infinity" }
+        return "-Infinity"
+    }
+    "${f}"
+}
+
+// Extended protocol in one flight: Parse (unnamed statement),
+// Bind (unnamed portal, parameters out of band), Describe portal,
+// Execute, Sync. The SQL and the parameter bytes are in separate
+// messages; nothing a parameter contains can reach the parser.
+pub fn pg_extended_messages(sql: str, params: Vec<Value>) -> Result<Vec<u8>, str> {
+    if sql.is_empty() { return .Err("postgres: empty query") }
+    if sql.len() > max_sql_bytes() { return .Err("postgres: query too large") }
+    if pg_has_nul(sql) { return .Err("postgres: query contains NUL") }
+    if params.len() > max_params() {
+        return .Err("postgres: too many parameters (${params.len()} > ${max_params()})")
+    }
+    for v in params {
+        match v {
+            .Text(s) => {
+                if s.len() > max_text_bytes() {
+                    return .Err("postgres: text parameter too large")
+                }
+                if pg_has_nul(s) {
+                    return .Err("postgres: text parameter contains NUL")
+                }
+            },
+            .Blob(bs) => {
+                if bs.len() > max_blob_bytes() {
+                    return .Err("postgres: blob parameter too large")
+                }
+            },
+            _ => {},
+        }
+    }
+    let out = Vec.new<u8>()
+    // Parse
+    let parse = Vec.new<u8>()
+    pg_push_cstr(mut parse, "")
+    pg_push_cstr(mut parse, sql)
+    pg_push_u16be(mut parse, params.len())
+    for v in params { pg_push_u32be(mut parse, pg_param_oid(v)) }
+    pg_push_bytes(mut out, pg_message(80, parse))
+    // Bind
+    let bind = Vec.new<u8>()
+    pg_push_cstr(mut bind, "")
+    pg_push_cstr(mut bind, "")
+    pg_push_u16be(mut bind, params.len())
+    for v in params { pg_push_u16be(mut bind, pg_param_format(v)) }
+    pg_push_u16be(mut bind, params.len())
+    for v in params {
+        match v {
+            .Null => pg_push_i32be(mut bind, -1),
+            .Bool(b) => {
+                let s = if b { "true" } else { "false" }
+                pg_push_u32be(mut bind, s.len())
+                pg_push_bytes(mut bind, std.bytes.of_str(s))
+            },
+            .Int(n) => {
+                let s = "${n}"
+                pg_push_u32be(mut bind, s.len())
+                pg_push_bytes(mut bind, std.bytes.of_str(s))
+            },
+            .Float(f) => {
+                let s = pg_float_text(f)
+                pg_push_u32be(mut bind, s.len())
+                pg_push_bytes(mut bind, std.bytes.of_str(s))
+            },
+            .Text(s) => {
+                pg_push_u32be(mut bind, s.len())
+                pg_push_bytes(mut bind, std.bytes.of_str(s))
+            },
+            .Blob(bs) => {
+                pg_push_u32be(mut bind, bs.len())
+                pg_push_bytes(mut bind, bs.clone())
+            },
+        }
+    }
+    // One result format code: text for every column.
+    pg_push_u16be(mut bind, 1)
+    pg_push_u16be(mut bind, 0)
+    pg_push_bytes(mut out, pg_message(66, bind))
+    // Describe portal
+    let describe = Vec.new<u8>()
+    describe.push(80)
+    pg_push_cstr(mut describe, "")
+    pg_push_bytes(mut out, pg_message(68, describe))
+    // Execute, no row limit
+    let execute = Vec.new<u8>()
+    pg_push_cstr(mut execute, "")
+    pg_push_u32be(mut execute, 0)
+    pg_push_bytes(mut out, pg_message(69, execute))
+    // Sync
+    pg_push_bytes(mut out, pg_message(83, Vec.new<u8>()))
+    .Ok(out)
+}
+
+// ---------- authentication helpers (pure, unit-tested) ----------
+
+// "md5" + hex(md5(hex(md5(password + user)) + salt))
+pub fn pg_md5_password(user: str, password: str, salt: Vec<u8>) -> str {
+    let inner = std.crypto.md5(std.bytes.of_str("${password}${user}"))
+    let inner_hex = std.enc.hex_str(pg_array32_to_vec16(inner))
+    let outer_input = std.bytes.of_str(inner_hex)
+    pg_push_bytes(mut outer_input, salt)
+    let outer = std.crypto.md5(outer_input)
+    "md5${std.enc.hex_str(pg_array32_to_vec16(outer))}"
+}
+
+priv fn pg_array32_to_vec16(a: [u8; 16]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= 16 { break }
+        out.push(a[i])
+        i = i + 1
+    }
+    out
+}
+
+priv fn pg_array_to_vec(a: [u8; 32]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= 32 { break }
+        out.push(a[i])
+        i = i + 1
+    }
+    out
+}
+
+priv fn pg_scram_escape_user(user: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    loop {
+        if i >= user.len() { break }
+        let b = user.byte(i)
+        if b == 61 {
+            out.push("=3D")
+        } else if b == 44 {
+            out.push("=2C")
+        } else {
+            // Append the single byte as text only on a char
+            // boundary; user names are validated UTF-8 str, and
+            // '=' / ',' are ASCII, so byte runs between them are
+            // whole chars. Rebuild via slice of the original.
+            let start = i
+            loop {
+                if i >= user.len() { break }
+                let c = user.byte(i)
+                if c == 61 || c == 44 { break }
+                i = i + 1
+            }
+            out.push(user[start..i])
+            continue
+        }
+        i = i + 1
+    }
+    out
+}
+
+// Returns (client-first-bare, full client-first with gs2 header).
+// gs2 "n,," = no channel binding (no TLS; see header limits).
+pub fn pg_scram_client_first(user: str, client_nonce_b64: str) -> (str, str) {
+    let bare = "n=${pg_scram_escape_user(user)},r=${client_nonce_b64}"
+    (bare.clone(), "n,,${bare}")
+}
+
+priv fn pg_scram_attr(msg: str, key: str) -> Option<str> {
+    for part in msg.split(",") {
+        if part.len() > 2 && part[0..2] == "${key}=" {
+            return .Some(part[2..part.len()].clone())
+        }
+    }
+    .None
+}
+
+// Verify server-first, derive keys, and produce client-final.
+// Returns (client-final message, expected server signature bytes).
+// Fail-closed on: nonce not extending ours, bad/short salt,
+// iteration count outside 1..1000000 (DoS cap), malformed attrs.
+pub fn pg_scram_client_final(
+    password: str,
+    client_first_bare: str,
+    client_nonce_b64: str,
+    server_first: str,
+) -> Result<(str, Vec<u8>), str> {
+    if pg_scram_attr(server_first, "m").is_some() {
+        return .Err("postgres: SCRAM mandatory extension not supported")
+    }
+    let server_nonce = match pg_scram_attr(server_first, "r") {
+        .Some(v) => v,
+        .None => return .Err("postgres: SCRAM server-first missing nonce"),
+    }
+    if server_nonce.len() <= client_nonce_b64.len()
+        || !server_nonce.starts_with(client_nonce_b64) {
+        return .Err("postgres: SCRAM server nonce does not extend client nonce")
+    }
+    let salt_b64 = match pg_scram_attr(server_first, "s") {
+        .Some(v) => v,
+        .None => return .Err("postgres: SCRAM server-first missing salt"),
+    }
+    let salt = match try std.enc.base64_decode_vec(std.bytes.of_str(salt_b64), .Standard) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("postgres: SCRAM salt is not valid base64"),
+    }
+    if salt.is_empty() || salt.len() > 64 {
+        return .Err("postgres: SCRAM salt length out of range")
+    }
+    let iter_text = match pg_scram_attr(server_first, "i") {
+        .Some(v) => v,
+        .None => return .Err("postgres: SCRAM server-first missing iterations"),
+    }
+    let iterations_opt: Option<u64> = try std.num.parse_u64(iter_text)
+    let iterations = match iterations_opt {
+        .Some(v) => v,
+        .None => return .Err("postgres: SCRAM iteration count malformed"),
+    }
+    if iterations < 1 || iterations > 1000000 {
+        return .Err("postgres: SCRAM iteration count out of range")
+    }
+    let salted = match try std.crypto.pbkdf2_hmac_sha256(
+        std.bytes.of_str(password), salt, iterations.to_u32(), 32) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("postgres: SCRAM key derivation failed"),
+    }
+    let client_key = pg_array_to_vec(
+        std.crypto.hmac_sha256(salted, std.bytes.of_str("Client Key")))
+    let stored_key = pg_array_to_vec(std.crypto.sha256(client_key))
+    let server_key = pg_array_to_vec(
+        std.crypto.hmac_sha256(salted, std.bytes.of_str("Server Key")))
+    let without_proof = "c=biws,r=${server_nonce}"
+    let auth_message = "${client_first_bare},${server_first},${without_proof}"
+    let client_sig = pg_array_to_vec(
+        std.crypto.hmac_sha256(stored_key, std.bytes.of_str(auth_message)))
+    let proof = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= 32 { break }
+        proof.push(pg_xor_byte(client_key[i], client_sig[i]))
+        i = i + 1
+    }
+    let server_sig = pg_array_to_vec(
+        std.crypto.hmac_sha256(server_key, std.bytes.of_str(auth_message)))
+    let final_msg = "${without_proof},p=${std.enc.base64_str(proof, .Standard)}"
+    .Ok((final_msg, server_sig))
+}
+
+priv fn pg_xor_byte(a: u8, b: u8) -> u8 {
+    // Arithmetic XOR: avoids relying on bitwise operator support.
+    let x = a.to_u64()
+    let y = b.to_u64()
+    let out: u64 = 0
+    let bit: u64 = 1
+    loop {
+        if bit > 128 { break }
+        let xb = x / bit % 2
+        let yb = y / bit % 2
+        if xb != yb { out = out + bit }
+        bit = bit * 2
+    }
+    out.to_u8()
+}
+
+// Constant-time check of server-final "v=<base64 signature>".
+// An "e=<error>" server-final is always a failure.
+pub fn pg_scram_verify_server_final(expected_sig: Vec<u8>, server_final: str) -> bool {
+    if pg_scram_attr(server_final, "e").is_some() { return false }
+    let v = match pg_scram_attr(server_final, "v") {
+        .Some(x) => x,
+        .None => return false,
+    }
+    let got = match try std.enc.base64_decode_vec(std.bytes.of_str(v), .Standard) {
+        .Ok(x) => x,
+        .Err(_) => return false,
+    }
+    if got.len() != expected_sig.len() { return false }
+    let diff: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= got.len() { break }
+        diff = diff + pg_xor_byte(got[i], expected_sig[i]).to_u64()
+        i = i + 1
+    }
+    diff == 0
+}
+
+// ---------- backend payload decoding (pure, unit-tested) ----------
+
+priv struct PgReader {
+    priv data: Vec<u8>
+    priv pos: u64
+}
+
+priv fn PgReader.remaining(r: PgReader) -> u64 {
+    r.data.len() - r.pos
+}
+
+priv fn PgReader.u8(mut r: PgReader) -> Result<u64, str> {
+    if r.remaining() < 1 { return .Err("postgres: truncated message") }
+    let v = r.data[r.pos].to_u64()
+    r.pos = r.pos + 1
+    .Ok(v)
+}
+
+priv fn PgReader.u16be(mut r: PgReader) -> Result<u64, str> {
+    if r.remaining() < 2 { return .Err("postgres: truncated message") }
+    let v = r.data[r.pos].to_u64() * 256 + r.data[r.pos + 1].to_u64()
+    r.pos = r.pos + 2
+    .Ok(v)
+}
+
+priv fn PgReader.i16be(mut r: PgReader) -> Result<i64, str> {
+    match r.u16be() {
+        .Err(m) => .Err(m),
+        .Ok(v) => .Ok(if v >= 32768 { v.to_i64() - 65536 } else { v.to_i64() }),
+    }
+}
+
+priv fn PgReader.u32be(mut r: PgReader) -> Result<u64, str> {
+    if r.remaining() < 4 { return .Err("postgres: truncated message") }
+    let v = r.data[r.pos].to_u64() * 16777216
+        + r.data[r.pos + 1].to_u64() * 65536
+        + r.data[r.pos + 2].to_u64() * 256
+        + r.data[r.pos + 3].to_u64()
+    r.pos = r.pos + 4
+    .Ok(v)
+}
+
+priv fn PgReader.i32be(mut r: PgReader) -> Result<i64, str> {
+    match r.u32be() {
+        .Err(m) => .Err(m),
+        .Ok(v) => .Ok(if v >= 2147483648 { v.to_i64() - 4294967296 } else { v.to_i64() }),
+    }
+}
+
+priv fn PgReader.bytes(mut r: PgReader, n: u64) -> Result<Vec<u8>, str> {
+    if r.remaining() < n { return .Err("postgres: truncated message") }
+    let out = r.data.slice(r.pos, r.pos + n)
+    r.pos = r.pos + n
+    .Ok(out)
+}
+
+priv fn PgReader.cstr(mut r: PgReader) -> Result<str, str> {
+    let start = r.pos
+    loop {
+        if r.pos >= r.data.len() {
+            return .Err("postgres: unterminated string in message")
+        }
+        if r.data[r.pos] == 0 { break }
+        r.pos = r.pos + 1
+    }
+    let raw = r.data.slice(start, r.pos)
+    r.pos = r.pos + 1
+    match try std.text.from_utf8(raw) {
+        .Ok(s) => .Ok(s),
+        .Err(_) => .Err("postgres: invalid UTF-8 in message string"),
+    }
+}
+
+priv fn PgReader.done(r: PgReader) -> bool {
+    r.pos == r.data.len()
+}
+
+// ErrorResponse / NoticeResponse: field-code byte + cstr pairs,
+// terminated by a zero byte. Formatted "PG <sqlstate>: <message>"
+// with detail/hint appended when present. A payload without the
+// terminator, or without sqlstate/message, is malformed -- the
+// caller treats that as a broken stream, never as success.
+pub fn pg_decode_error(payload: Vec<u8>) -> Result<str, str> {
+    let r = PgReader { data: payload.clone(), pos: 0 }
+    let severity = ""
+    let code = ""
+    let message = ""
+    let detail = ""
+    let hint = ""
+    loop {
+        let field = match r.u8() {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        if field == 0 { break }
+        let value = match r.cstr() {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        if field == 83 || field == 86 {
+            severity = value.clone()
+        } else if field == 67 {
+            code = value.clone()
+        } else if field == 77 {
+            message = value.clone()
+        } else if field == 68 {
+            detail = value.clone()
+        } else if field == 72 {
+            hint = value.clone()
+        }
+    }
+    if !r.done() { return .Err("postgres: trailing bytes in error message") }
+    if code.is_empty() || message.is_empty() {
+        return .Err("postgres: error message missing sqlstate or message")
+    }
+    let out = "PG ${code}: ${message}"
+    if !severity.is_empty() { out.push(" [${severity}]") }
+    if !detail.is_empty() { out.push(" detail: ${detail}") }
+    if !hint.is_empty() { out.push(" hint: ${hint}") }
+    .Ok(out)
+}
+
+pub fn pg_decode_row_description(payload: Vec<u8>) -> Result<Vec<PgColumn>, str> {
+    let r = PgReader { data: payload.clone(), pos: 0 }
+    let count = match r.i16be() {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if count < 0 || count > 4096 {
+        return .Err("postgres: column count out of range")
+    }
+    let cols = Vec.new<PgColumn>()
+    let i: i64 = 0
+    loop {
+        if i >= count { break }
+        let name = match r.cstr() {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        if name.is_empty() { return .Err("postgres: empty column name") }
+        // table OID (4), attribute number (2)
+        match r.bytes(6) {
+            .Ok(_) => {},
+            .Err(m) => return .Err(m),
+        }
+        let type_oid = match r.u32be() {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        // type length (2), type modifier (4)
+        match r.bytes(6) {
+            .Ok(_) => {},
+            .Err(m) => return .Err(m),
+        }
+        let format = match r.i16be() {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        if format != 0 && format != 1 {
+            return .Err("postgres: unknown column format code")
+        }
+        cols.push(PgColumn { name: name, type_oid: type_oid, format: format.to_u64() })
+        i = i + 1
+    }
+    if !r.done() { return .Err("postgres: trailing bytes in RowDescription") }
+    .Ok(cols)
+}
+
+priv fn pg_decode_text_value(type_oid: u64, raw: Vec<u8>) -> Result<Value, str> {
+    if type_oid == 17 {
+        // bytea text output is \x<hex> (bytea_output=hex default).
+        // The legacy escape format is refused, not guessed at.
+        let s = match try std.text.from_utf8(raw.clone()) {
+            .Ok(v) => v,
+            .Err(_) => return .Err("postgres: bytea value is not hex text"),
+        }
+        if s.len() < 2 || s[0..2] != "\\x" {
+            return .Err("postgres: bytea value not in hex format")
+        }
+        let hex = s[2..s.len()]
+        return match try std.enc.hex_decode_vec(hex) {
+            .Ok(v) => .Ok(.Blob(v)),
+            .Err(_) => .Err("postgres: bytea hex malformed"),
+        }
+    }
+    let s = match try std.text.from_utf8(raw.clone()) {
+        .Ok(v) => v,
+        .Err(_) => {
+            // Unknown/binary type with non-UTF-8 bytes: keep the
+            // bytes exactly instead of lossy-decoding them.
+            if type_oid == 16 || type_oid == 20 || type_oid == 21
+                || type_oid == 23 || type_oid == 700 || type_oid == 701
+                || type_oid == 25 || type_oid == 1043 || type_oid == 1042 {
+                return .Err("postgres: invalid UTF-8 in text value")
+            }
+            return .Ok(.Blob(raw.clone()))
+        },
+    }
+    if pg_has_nul(s) { return .Err("postgres: NUL in text value") }
+    if type_oid == 16 {
+        if s == "t" { return .Ok(.Bool(true)) }
+        if s == "f" { return .Ok(.Bool(false)) }
+        return .Err("postgres: malformed bool value")
+    }
+    if type_oid == 20 || type_oid == 21 || type_oid == 23 {
+        let parsed: Option<i64> = try std.num.parse_i64(s)
+        return match parsed {
+            .Some(v) => .Ok(.Int(v)),
+            .None => .Err("postgres: malformed integer value"),
+        }
+    }
+    if type_oid == 700 || type_oid == 701 {
+        if s == "Infinity" { return .Ok(.Float(std.f64.INFINITY)) }
+        if s == "-Infinity" { return .Ok(.Float(std.f64.NEG_INFINITY)) }
+        if s == "NaN" { return .Ok(.Float(std.f64.NAN)) }
+        return match try std.num.parse_f64(s) {
+            .Ok(v) => .Ok(.Float(v)),
+            .Err(_) => .Err("postgres: malformed float value"),
+        }
+    }
+    // text/varchar/char/name/uuid/json/jsonb/date/time/timestamp/
+    // numeric/money/oid and anything else: exact text.
+    .Ok(.Text(s))
+}
+
+pub fn pg_decode_data_row(payload: Vec<u8>, columns: Vec<PgColumn>) -> Result<Row, str> {
+    let r = PgReader { data: payload.clone(), pos: 0 }
+    let count = match r.i16be() {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if count < 0 || count.to_u64() != columns.len() {
+        return .Err("postgres: DataRow field count does not match RowDescription")
+    }
+    let names = Vec.new<str>()
+    let values = Vec.new<Value>()
+    let i: u64 = 0
+    loop {
+        if i >= columns.len() { break }
+        let len = match r.i32be() {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        names.push(columns[i].name.clone())
+        if len == -1 {
+            values.push(.Null)
+        } else if len < -1 {
+            return .Err("postgres: DataRow field length invalid")
+        } else {
+            let raw = match r.bytes(len.to_u64()) {
+                .Ok(v) => v,
+                .Err(m) => return .Err(m),
+            }
+            if columns[i].format == 1 && columns[i].type_oid != 17 {
+                // We only ever request text results; a binary
+                // column we did not ask for is a protocol surprise.
+                return .Err("postgres: unexpected binary result column")
+            }
+            if columns[i].format == 1 {
+                // Binary bytea is the raw bytes.
+                values.push(.Blob(raw.clone()))
+                i = i + 1
+                continue
+            }
+            let value = match pg_decode_text_value(columns[i].type_oid, raw) {
+                .Ok(v) => v,
+                .Err(m) => return .Err(m),
+            }
+            values.push(value)
+        }
+        i = i + 1
+    }
+    if !r.done() { return .Err("postgres: trailing bytes in DataRow") }
+    .Ok(Row.new(names, values))
+}
+
+// Validate one complete backend message frame (type + length +
+// payload) without a socket. The length word must agree exactly
+// with the buffer and respect the cap; this is the same check the
+// socket reader applies before reading a body.
+pub fn pg_check_frame(frame: Vec<u8>, max_message_bytes: u64) -> Result<u64, str> {
+    if frame.len() < 5 { return .Err("postgres: frame shorter than header") }
+    let len = frame[1].to_u64() * 16777216 + frame[2].to_u64() * 65536
+        + frame[3].to_u64() * 256 + frame[4].to_u64()
+    if len < 4 { return .Err("postgres: message length smaller than length word") }
+    if len - 4 > max_message_bytes {
+        return .Err("postgres: message length exceeds cap")
+    }
+    if frame.len() != len + 1 {
+        return .Err("postgres: frame length does not match length word")
+    }
+    .Ok(frame[0].to_u64())
+}
+
+// CommandComplete tag -> affected rows: last space-separated
+// number ("INSERT 0 3", "UPDATE 2", "SELECT 5", "DELETE 1").
+priv fn pg_tag_rows(tag: str) -> u64 {
+    let parts = tag.split(" ")
+    if parts.is_empty() { return 0 }
+    let parsed: Option<u64> = try std.num.parse_u64(parts[parts.len() - 1])
+    match parsed {
+        .Some(v) => v,
+        .None => 0,
+    }
+}
+
+// ---------- connection ----------
+
+priv fn pg_send(mut c: PgConnection, bytes: Vec<u8>) -> Result<(), str> needs { std.sys.Net } {
+    match try std.sys.Net.send(c.fd, bytes) {
+        .Ok(_) => .Ok(()),
+        .Err(_) => {
+            c.broken = true
+            .Err("postgres: socket write failed")
+        },
+    }
+}
+
+// Buffer at least n bytes or fail. EOF before n is a truncation,
+// never a short read treated as a whole message.
+priv fn pg_fill(mut c: PgConnection, n: u64) -> Result<(), str> needs { std.sys.Net } {
+    loop {
+        if c.buf.len() - c.pos >= n { break }
+        let chunk = std.bytes.Bytes.new()
+        let got = match try std.sys.Net.recv_upto(c.fd, mut chunk, 65536) {
+            .Ok(v) => v,
+            .Err(_) => {
+                c.broken = true
+                return .Err("postgres: socket read failed")
+            },
+        }
+        if got == 0 {
+            c.broken = true
+            return .Err("postgres: connection closed by server mid-message")
+        }
+        for b in chunk.view_of() { c.buf.push(b) }
+    }
+    .Ok(())
+}
+
+// Read one backend message: (type byte, payload). The length word
+// is checked against the cap before the body is read, so a lying
+// length cannot force a giant allocation or an endless read.
+priv fn pg_read_message(mut c: PgConnection) -> Result<(u64, Vec<u8>), str> needs { std.sys.Net } {
+    match pg_fill(mut c, 5) {
+        .Ok(_) => {},
+        .Err(m) => return .Err(m),
+    }
+    let type_byte = c.buf[c.pos].to_u64()
+    let len = c.buf[c.pos + 1].to_u64() * 16777216
+        + c.buf[c.pos + 2].to_u64() * 65536
+        + c.buf[c.pos + 3].to_u64() * 256
+        + c.buf[c.pos + 4].to_u64()
+    if len < 4 {
+        c.broken = true
+        return .Err("postgres: message length smaller than length word")
+    }
+    if len - 4 > c.max_msg {
+        c.broken = true
+        return .Err("postgres: message length exceeds cap (${len - 4} > ${c.max_msg})")
+    }
+    match pg_fill(mut c, len + 1) {
+        .Ok(_) => {},
+        .Err(m) => return .Err(m),
+    }
+    let payload = c.buf.slice(c.pos + 5, c.pos + len + 1)
+    c.pos = c.pos + len + 1
+    if c.pos == c.buf.len() {
+        c.buf = Vec.new<u8>()
+        c.pos = 0
+    } else if c.pos > 1048576 {
+        c.buf = c.buf.slice(c.pos, c.buf.len())
+        c.pos = 0
+    }
+    .Ok((type_byte, payload))
+}
+
+priv fn pg_note_param(mut c: PgConnection, payload: Vec<u8>) -> Result<(), str> {
+    let r = PgReader { data: payload.clone(), pos: 0 }
+    let key = match r.cstr() { .Ok(v) => v, .Err(m) => return .Err(m) }
+    let value = match r.cstr() { .Ok(v) => v, .Err(m) => return .Err(m) }
+    if !r.done() { return .Err("postgres: trailing bytes in ParameterStatus") }
+    let i: u64 = 0
+    loop {
+        if i + 1 >= c.params.len() { break }
+        if c.params[i] == key {
+            c.params[i + 1] = value.clone()
+            return .Ok(())
+        }
+        i = i + 2
+    }
+    if c.params.len() >= 512 {
+        return .Err("postgres: too many ParameterStatus entries")
+    }
+    c.params.push(key)
+    c.params.push(value)
+    .Ok(())
+}
+
+// Authentication + startup completion. On any failure the caller
+// closes the socket; a half-authenticated connection is never
+// handed out.
+priv fn pg_handshake(mut c: PgConnection, cfg: PgConfig) -> Result<(), str>
+    needs { std.sys.Net, std.sys.Random } {
+    let startup = match pg_startup_message(cfg) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    match pg_send(mut c, startup) {
+        .Ok(_) => {},
+        .Err(m) => return .Err(m),
+    }
+    let scram_bare = ""
+    let scram_nonce = ""
+    let scram_expected_sig = Vec.new<u8>()
+    let scram_started = false
+    let scram_verified = false
+    let authenticated = false
+    let messages: u64 = 0
+    loop {
+        messages = messages + 1
+        if messages > 128 {
+            c.broken = true
+            return .Err("postgres: too many startup messages")
+        }
+        let (type_byte, payload) = match pg_read_message(mut c) {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        if type_byte == 82 {
+            // Authentication
+            let r = PgReader { data: payload.clone(), pos: 0 }
+            let code = match r.i32be() {
+                .Ok(v) => v,
+                .Err(m) => { c.broken = true; return .Err(m) },
+            }
+            if code == 0 {
+                if !r.done() {
+                    c.broken = true
+                    return .Err("postgres: trailing bytes in AuthenticationOk")
+                }
+                if scram_started && !scram_verified {
+                    // The server must prove itself (SASLFinal)
+                    // before AuthenticationOk is accepted.
+                    c.broken = true
+                    return .Err("postgres: AuthenticationOk before SCRAM server signature")
+                }
+                authenticated = true
+                // Keep reading ParameterStatus/BackendKeyData
+                // until ReadyForQuery below.
+            } else if code == 3 {
+                if !cfg.allow_cleartext_password {
+                    c.broken = true
+                    return .Err("postgres: server requested cleartext password; refused (allow_cleartext_password is false, no TLS)")
+                }
+                let body = Vec.new<u8>()
+                pg_push_cstr(mut body, cfg.password)
+                match pg_send(mut c, pg_message(112, body)) {
+                    .Ok(_) => {},
+                    .Err(m) => return .Err(m),
+                }
+            } else if code == 5 {
+                let salt = match r.bytes(4) {
+                    .Ok(v) => v,
+                    .Err(m) => { c.broken = true; return .Err(m) },
+                }
+                if !r.done() {
+                    c.broken = true
+                    return .Err("postgres: trailing bytes in MD5 auth request")
+                }
+                let body = Vec.new<u8>()
+                pg_push_cstr(mut body, pg_md5_password(cfg.user, cfg.password, salt))
+                match pg_send(mut c, pg_message(112, body)) {
+                    .Ok(_) => {},
+                    .Err(m) => return .Err(m),
+                }
+            } else if code == 10 {
+                // SASL mechanism list, NUL-separated, empty ends.
+                let offered = false
+                loop {
+                    let mech = match r.cstr() {
+                        .Ok(v) => v,
+                        .Err(m) => { c.broken = true; return .Err(m) },
+                    }
+                    if mech.is_empty() { break }
+                    if mech == "SCRAM-SHA-256" { offered = true }
+                }
+                if !offered {
+                    c.broken = true
+                    return .Err("postgres: server does not offer SCRAM-SHA-256")
+                }
+                let nonce_bytes = match try std.sys.Random.bytes(24) {
+                    .Ok(v) => v,
+                    .Err(_) => return .Err("postgres: random source failed"),
+                }
+                scram_nonce = std.enc.base64_str(nonce_bytes, .Standard)
+                let (bare, full) = pg_scram_client_first(cfg.user, scram_nonce)
+                scram_bare = bare
+                scram_started = true
+                let body = Vec.new<u8>()
+                pg_push_cstr(mut body, "SCRAM-SHA-256")
+                pg_push_u32be(mut body, full.len())
+                pg_push_bytes(mut body, std.bytes.of_str(full))
+                match pg_send(mut c, pg_message(112, body)) {
+                    .Ok(_) => {},
+                    .Err(m) => return .Err(m),
+                }
+            } else if code == 11 {
+                if !scram_started {
+                    c.broken = true
+                    return .Err("postgres: SCRAM continue before client-first")
+                }
+                let server_first = match try std.text.from_utf8(
+                    payload.slice(4, payload.len())) {
+                    .Ok(v) => v,
+                    .Err(_) => {
+                        c.broken = true
+                        return .Err("postgres: SCRAM server-first not UTF-8")
+                    },
+                }
+                let (final_msg, expected) = match pg_scram_client_final(
+                    cfg.password, scram_bare, scram_nonce, server_first) {
+                    .Ok(v) => v,
+                    .Err(m) => { c.broken = true; return .Err(m) },
+                }
+                scram_expected_sig = expected
+                match pg_send(mut c, pg_message(112, std.bytes.of_str(final_msg))) {
+                    .Ok(_) => {},
+                    .Err(m) => return .Err(m),
+                }
+            } else if code == 12 {
+                if !scram_started || scram_expected_sig.is_empty() {
+                    c.broken = true
+                    return .Err("postgres: SCRAM final before client-final")
+                }
+                let server_final = match try std.text.from_utf8(
+                    payload.slice(4, payload.len())) {
+                    .Ok(v) => v,
+                    .Err(_) => {
+                        c.broken = true
+                        return .Err("postgres: SCRAM server-final not UTF-8")
+                    },
+                }
+                if !pg_scram_verify_server_final(scram_expected_sig, server_final) {
+                    c.broken = true
+                    return .Err("postgres: SCRAM server signature verification failed")
+                }
+                scram_verified = true
+            } else {
+                c.broken = true
+                return .Err("postgres: unsupported authentication method ${code}")
+            }
+        } else if type_byte == 83 {
+            match pg_note_param(mut c, payload) {
+                .Ok(_) => {},
+                .Err(m) => { c.broken = true; return .Err(m) },
+            }
+        } else if type_byte == 75 {
+            let r = PgReader { data: payload.clone(), pos: 0 }
+            let pid = match r.i32be() {
+                .Ok(v) => v,
+                .Err(m) => { c.broken = true; return .Err(m) },
+            }
+            let key = match r.i32be() {
+                .Ok(v) => v,
+                .Err(m) => { c.broken = true; return .Err(m) },
+            }
+            if !r.done() {
+                c.broken = true
+                return .Err("postgres: trailing bytes in BackendKeyData")
+            }
+            c.backend_pid = pid
+            c.backend_key = key
+        } else if type_byte == 78 {
+            match pg_decode_error(payload) {
+                .Ok(v) => c.last_notice = v,
+                .Err(m) => { c.broken = true; return .Err(m) },
+            }
+        } else if type_byte == 69 {
+            // Startup errors are fatal: the server closes after
+            // this, there is no ReadyForQuery to resync to.
+            c.broken = true
+            return match pg_decode_error(payload) {
+                .Ok(v) => .Err(v),
+                .Err(m) => .Err(m),
+            }
+        } else if type_byte == 90 {
+            if !authenticated {
+                c.broken = true
+                return .Err("postgres: ReadyForQuery before AuthenticationOk")
+            }
+            if payload.len() != 1 {
+                c.broken = true
+                return .Err("postgres: malformed ReadyForQuery")
+            }
+            let status = payload[0]
+            if status == 73 { c.tx_status = "idle" }
+            else if status == 84 { c.tx_status = "in-transaction" }
+            else if status == 69 { c.tx_status = "failed-transaction" }
+            else {
+                c.broken = true
+                return .Err("postgres: unknown transaction status byte")
+            }
+            return .Ok(())
+        } else {
+            c.broken = true
+            return .Err("postgres: unexpected message type ${type_byte} during startup")
+        }
+    }
+}
+
+priv fn pg_dial(host: str, port: u16) -> Result<std.os.Fd, str>
+    needs { std.sys.Net, std.sys.Dns } {
+    let addrs = match try std.sys.Dns.resolve(host) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("postgres: cannot resolve host"),
+    }
+    if addrs.is_empty() { return .Err("postgres: host resolved to no addresses") }
+    for addr_text in addrs {
+        let addr = match try std.sys.SocketAddr.parse_ip(addr_text, port) {
+            .Ok(v) => v,
+            .Err(_) => continue,
+        }
+        match try std.sys.Net.connect(addr, .None) {
+            .Ok(fd) => return .Ok(move fd),
+            .Err(_) => continue,
+        }
+    }
+    .Err("postgres: cannot connect to host")
+}
+
+pub fn PgConnection.connect(cfg: PgConfig) -> Result<PgConnection, str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Random } {
+    let err = pg_config_error(cfg)
+    if !err.is_empty() { return .Err(err) }
+    let fd = match pg_dial(cfg.host, cfg.port) {
+        .Ok(v) => move v,
+        .Err(m) => return .Err(m),
+    }
+    let conn = PgConnection {
+        fd: move fd,
+        buf: Vec.new<u8>(),
+        pos: 0,
+        max_msg: cfg.max_message_bytes,
+        params: Vec.new<str>(),
+        backend_pid: 0,
+        backend_key: 0,
+        tx_status: "idle",
+        last_notice: "",
+        broken: false,
+    }
+    match pg_handshake(mut conn, cfg) {
+        .Ok(_) => .Ok(move conn),
+        .Err(m) => {
+            let PgConnection { fd, .. } = move conn
+            std.sys.Net.close_quiet(move fd)
+            .Err(m)
+        },
+    }
+}
+
+// Best-effort Terminate, then close. Consumes the connection.
+pub fn PgConnection.close(move c: PgConnection) needs { std.sys.Net } {
+    if !c.broken {
+        let _ = try std.sys.Net.send(c.fd, pg_message(88, Vec.new<u8>()))
+    }
+    let PgConnection { fd, .. } = move c
+    std.sys.Net.close_quiet(move fd)
+}
+
+pub fn PgConnection.backend_pid(c: PgConnection) -> i64 { c.backend_pid }
+pub fn PgConnection.tx_status(c: PgConnection) -> str { c.tx_status.clone() }
+pub fn PgConnection.last_notice(c: PgConnection) -> str { c.last_notice.clone() }
+pub fn PgConnection.is_broken(c: PgConnection) -> bool { c.broken }
+
+pub fn PgConnection.parameter(c: PgConnection, name: str) -> Option<str> {
+    let i: u64 = 0
+    loop {
+        if i + 1 >= c.params.len() { break }
+        if c.params[i] == name { return .Some(c.params[i + 1].clone()) }
+        i = i + 2
+    }
+    .None
+}
+
+// Ask the server to cancel the query running on another
+// connection (pid/key from that connection's BackendKeyData).
+pub fn pg_cancel(host: str, port: u16, backend_pid: i64, backend_key: i64)
+    -> Result<(), str> needs { std.sys.Net, std.sys.Dns } {
+    if host.is_empty() || host.len() > 255 || pg_has_nul(host) || port == 0 {
+        return .Err("postgres: invalid cancel target")
+    }
+    let fd = match pg_dial(host, port) {
+        .Ok(v) => move v,
+        .Err(m) => return .Err(m),
+    }
+    let sent = try std.sys.Net.send(fd, pg_cancel_message(backend_pid, backend_key))
+    std.sys.Net.close_quiet(move fd)
+    match sent {
+        .Ok(_) => .Ok(()),
+        .Err(_) => .Err("postgres: cancel request write failed"),
+    }
+}
+
+// Collect messages until ReadyForQuery. A server ErrorResponse is
+// reported after resync (connection stays usable); framing or
+// protocol violations mark the connection broken.
+priv fn pg_collect(mut c: PgConnection) -> Result<Vec<PgResult>, str>
+    needs { std.sys.Net } {
+    let results = Vec.new<PgResult>()
+    let columns = Vec.new<PgColumn>()
+    let have_columns = false
+    let rows = Vec.new<Row>()
+    let server_error = ""
+    let total_rows: u64 = 0
+    let messages: u64 = 0
+    loop {
+        messages = messages + 1
+        if messages > 2000000 {
+            c.broken = true
+            return .Err("postgres: too many messages in one response")
+        }
+        let (type_byte, payload) = match pg_read_message(mut c) {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        if type_byte == 84 {
+            // RowDescription
+            if have_columns {
+                c.broken = true
+                return .Err("postgres: RowDescription before CommandComplete")
+            }
+            columns = match pg_decode_row_description(payload) {
+                .Ok(v) => v,
+                .Err(m) => { c.broken = true; return .Err(m) },
+            }
+            have_columns = true
+            rows = Vec.new<Row>()
+        } else if type_byte == 68 {
+            // DataRow
+            if !have_columns {
+                c.broken = true
+                return .Err("postgres: DataRow without RowDescription")
+            }
+            total_rows = total_rows + 1
+            if total_rows > 1000000 {
+                c.broken = true
+                return .Err("postgres: result row count exceeds cap")
+            }
+            let row = match pg_decode_data_row(payload, columns.clone()) {
+                .Ok(v) => v,
+                .Err(m) => { c.broken = true; return .Err(m) },
+            }
+            rows.push(row)
+        } else if type_byte == 67 {
+            // CommandComplete
+            let r = PgReader { data: payload.clone(), pos: 0 }
+            let tag = match r.cstr() {
+                .Ok(v) => v,
+                .Err(m) => { c.broken = true; return .Err(m) },
+            }
+            if !r.done() {
+                c.broken = true
+                return .Err("postgres: trailing bytes in CommandComplete")
+            }
+            let names = Vec.new<str>()
+            for col in columns { names.push(col.name.clone()) }
+            results.push(PgResult {
+                columns: names,
+                rows: rows.clone(),
+                command_tag: tag.clone(),
+                rows_affected: pg_tag_rows(tag),
+            })
+            columns = Vec.new<PgColumn>()
+            have_columns = false
+            rows = Vec.new<Row>()
+        } else if type_byte == 73 {
+            // EmptyQueryResponse
+            if !payload.is_empty() {
+                c.broken = true
+                return .Err("postgres: malformed EmptyQueryResponse")
+            }
+            results.push(PgResult {
+                columns: Vec.new<str>(),
+                rows: Vec.new<Row>(),
+                command_tag: "",
+                rows_affected: 0,
+            })
+        } else if type_byte == 69 {
+            // ErrorResponse: record, keep draining to ReadyForQuery
+            // (the server skips the rest of the extended sequence).
+            server_error = match pg_decode_error(payload) {
+                .Ok(v) => v,
+                .Err(m) => { c.broken = true; return .Err(m) },
+            }
+            have_columns = false
+            columns = Vec.new<PgColumn>()
+            rows = Vec.new<Row>()
+        } else if type_byte == 78 {
+            match pg_decode_error(payload) {
+                .Ok(v) => c.last_notice = v,
+                .Err(m) => { c.broken = true; return .Err(m) },
+            }
+        } else if type_byte == 83 {
+            match pg_note_param(mut c, payload) {
+                .Ok(_) => {},
+                .Err(m) => { c.broken = true; return .Err(m) },
+            }
+        } else if type_byte == 75 {
+            let r = PgReader { data: payload.clone(), pos: 0 }
+            let pid = match r.i32be() {
+                .Ok(v) => v,
+                .Err(m) => { c.broken = true; return .Err(m) },
+            }
+            let key = match r.i32be() {
+                .Ok(v) => v,
+                .Err(m) => { c.broken = true; return .Err(m) },
+            }
+            if !r.done() {
+                c.broken = true
+                return .Err("postgres: trailing bytes in BackendKeyData")
+            }
+            c.backend_pid = pid
+            c.backend_key = key
+        } else if type_byte == 65 {
+            // NotificationResponse: parsed for shape, then dropped
+            // (no LISTEN/NOTIFY delivery API).
+            let r = PgReader { data: payload.clone(), pos: 0 }
+            match r.i32be() {
+                .Ok(_) => {},
+                .Err(m) => { c.broken = true; return .Err(m) },
+            }
+            match r.cstr() {
+                .Ok(_) => {},
+                .Err(m) => { c.broken = true; return .Err(m) },
+            }
+            match r.cstr() {
+                .Ok(_) => {},
+                .Err(m) => { c.broken = true; return .Err(m) },
+            }
+            if !r.done() {
+                c.broken = true
+                return .Err("postgres: trailing bytes in NotificationResponse")
+            }
+        } else if type_byte == 49 || type_byte == 50 || type_byte == 51 {
+            // ParseComplete / BindComplete / CloseComplete
+            if !payload.is_empty() {
+                c.broken = true
+                return .Err("postgres: malformed completion message")
+            }
+        } else if type_byte == 110 {
+            // NoData (Describe of a statement with no result rows)
+            if !payload.is_empty() {
+                c.broken = true
+                return .Err("postgres: malformed NoData")
+            }
+            columns = Vec.new<PgColumn>()
+            have_columns = true
+            rows = Vec.new<Row>()
+        } else if type_byte == 116 {
+            // ParameterDescription
+            let r = PgReader { data: payload.clone(), pos: 0 }
+            let count = match r.i16be() {
+                .Ok(v) => v,
+                .Err(m) => { c.broken = true; return .Err(m) },
+            }
+            if count < 0 || payload.len() != 2 + count.to_u64() * 4 {
+                c.broken = true
+                return .Err("postgres: malformed ParameterDescription")
+            }
+        } else if type_byte == 90 {
+            if payload.len() != 1 {
+                c.broken = true
+                return .Err("postgres: malformed ReadyForQuery")
+            }
+            let status = payload[0]
+            if status == 73 { c.tx_status = "idle" }
+            else if status == 84 { c.tx_status = "in-transaction" }
+            else if status == 69 { c.tx_status = "failed-transaction" }
+            else {
+                c.broken = true
+                return .Err("postgres: unknown transaction status byte")
+            }
+            if !server_error.is_empty() { return .Err(server_error) }
+            return .Ok(results)
+        } else if type_byte == 71 || type_byte == 72 || type_byte == 87
+            || type_byte == 99 || type_byte == 100 {
+            c.broken = true
+            return .Err("postgres: COPY protocol not supported")
+        } else if type_byte == 115 {
+            c.broken = true
+            return .Err("postgres: PortalSuspended not supported (no row limit is set)")
+        } else {
+            c.broken = true
+            return .Err("postgres: unexpected message type ${type_byte}")
+        }
+    }
+}
+
+// Simple Query protocol. The SQL text goes to the server as-is
+// (it may contain several statements; one PgResult per statement).
+// Never interpolate values into it -- use query_params.
+pub fn PgConnection.simple_query(mut c: PgConnection, sql: str)
+    -> Result<Vec<PgResult>, str> needs { std.sys.Net } {
+    if c.broken {
+        return .Err("postgres: connection is broken; close it")
+    }
+    let msg = match pg_simple_query_message(sql) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    match pg_send(mut c, msg) {
+        .Ok(_) => {},
+        .Err(m) => return .Err(m),
+    }
+    pg_collect(mut c)
+}
+
+// Extended protocol with bound parameters ($1, $2, ...). One
+// statement per call; parameter values are sent in Bind, never
+// spliced into the SQL.
+pub fn PgConnection.query_params(mut c: PgConnection, sql: str, params: Vec<Value>)
+    -> Result<PgResult, str> needs { std.sys.Net } {
+    if c.broken {
+        return .Err("postgres: connection is broken; close it")
+    }
+    let msg = match pg_extended_messages(sql, params) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    match pg_send(mut c, msg) {
+        .Ok(_) => {},
+        .Err(m) => return .Err(m),
+    }
+    let results = match pg_collect(mut c) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if results.len() != 1 {
+        c.broken = true
+        return .Err("postgres: extended query returned ${results.len()} result sets")
+    }
+    .Ok(results[0].clone())
+}

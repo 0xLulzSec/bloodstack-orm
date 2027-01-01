@@ -1,4 +1,4 @@
 Workspace {
-    members: [".", "examples"]
+    members: [".", "examples", "fixtures/pg-mock/client"]
     toolchain: "0.0.28"
 }

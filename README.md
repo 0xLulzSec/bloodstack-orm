@@ -2,7 +2,9 @@
 
 A SQLite ORM for **Blood Lang**: query builder, schema builder,
 migrations, models, relations and transactions, with a native driver
-that executes against a real database file.
+that executes against a real database file. It also ships a pure
+Blood PostgreSQL wire-protocol client (`postgres.blood`, no libpq)
+for talking to a PostgreSQL server with bound parameters.
 
 Blood's standard library has no SQLite driver, so the driver in
 `sqlite.blood` binds the SQLite C API directly through FFI. The
@@ -389,6 +391,65 @@ conn.run_in_transaction(batch)   // BEGIN, all queries, COMMIT;
                                  // first failure rolls everything back
 ```
 
+## PostgreSQL wire client
+
+`postgres.blood` is a PostgreSQL frontend/backend protocol 3.0
+client in pure Blood over `std.sys.Net` (no FFI, no libpq). The
+library root stays `caps: []`: connecting carries
+`needs { std.sys.Net, std.sys.Dns, std.sys.Random }`, so the caller
+provides the host layers (for example `provide { std.sys.Host }`)
+and grants `[.Net, .Random]` to this package in its manifest.
+
+```blood
+let cfg = bloodstack_orm.PgConfig.new("db.internal", "alice", password, "appdb")
+let conn = match bloodstack_orm.PgConnection.connect(cfg) {
+    .Ok(c) => move c,
+    .Err(m) => return,
+}
+let params = Vec.new<bloodstack_orm.Value>()
+params.push(bloodstack_orm.text(name))
+let result = conn.query_params(
+    "SELECT id, name FROM users WHERE name = $1", params)
+bloodstack_orm.PgConnection.close(move conn)
+```
+
+Implemented: StartupMessage; cleartext (refused unless
+`cfg.allow_cleartext_password` is set), MD5 and SCRAM-SHA-256
+authentication (server signature verified, iteration count capped);
+simple Query with multiple result sets; extended
+Parse/Bind/Describe/Execute/Sync with parameters bound out of band,
+so a value can never change the statement; RowDescription/DataRow
+decoding for bool, int2/4/8, float4/8, bytea, text/varchar/char/
+name, with uuid/json/date/time/timestamp/numeric kept as exact text
+(`Value` has no decimal or timestamp variant); ErrorResponse as
+`PG <sqlstate>: <message>` with the stream resynchronised to
+ReadyForQuery so the connection stays usable; ParameterStatus,
+BackendKeyData, transaction status, and `pg_cancel()`.
+
+Framing is fail-closed: the length word is checked against
+`cfg.max_message_bytes` (default 16 MiB) before the body is read; a
+lying length, a truncated message, an unknown message type or COPY
+marks the connection broken instead of guessing a resync.
+
+Honest limits: **no TLS** (SSLRequest is never sent, so even
+SCRAM/MD5 run over plaintext TCP — use a trusted network or a
+tunnel, and keep cleartext auth off); no COPY, no LISTEN/NOTIFY
+delivery (notifications are parsed and dropped), no named prepared
+statements or portals, no pipelining, no connect/read timeout
+(blocking sockets), no SASLprep (passwords are raw UTF-8, matching
+PostgreSQL for ASCII). The ORM query builder/model layer targets
+SQLite; the PostgreSQL client is a driver-level API
+(`simple_query` / `query_params` returning `PgResult` rows), not a
+second ORM backend.
+
+The codec is unit-tested in `postgres_tests.blood` (including the
+RFC 7677 SCRAM vector and adversarial framing), and the live socket
+path is tested against a Python mock server:
+`fixtures/pg-mock/run.sh` runs trust, cleartext, cleartext-refused,
+MD5, SCRAM and three evil-framing modes over real TCP on loopback,
+with the mock asserting server-side that the injection payload
+stays in Bind and never reaches the Parse SQL.
+
 ## Example and tests
 
 The runnable example is `examples/main.blood`, declared by
@@ -417,8 +478,10 @@ and will be cited here with its SHA.
 
 ## Limits
 
-- SQLite only, one connection per `Connection`; there is no pool.
-  Open one connection per thread or guard a shared one yourself.
+- The ORM layer is SQLite only, one connection per `Connection`;
+  there is no pool. Open one connection per thread or guard a
+  shared one yourself. The PostgreSQL wire client is driver-level
+  only (see its section above for its own limits, notably no TLS).
 - The vendored amalgamation adds roughly 9 MB of C source to the
   package and is compiled on each fresh build. Linux and macOS link
   settings are declared in the manifest; Windows is untested.

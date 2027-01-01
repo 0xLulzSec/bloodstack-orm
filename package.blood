@@ -1,4 +1,4 @@
-/// SQLite ORM for Blood: query builder, model layer, schema builder, migrations, relations, and transactions, with bound parameters only.
+/// SQLite ORM for Blood (query builder, model layer, schema builder, migrations, relations, transactions) plus a pure-Blood PostgreSQL wire-protocol client; bound parameters only.
 Package {
     name: "bloodstack_orm"
     version: "0.3.0"

@@ -78,10 +78,19 @@ Targets for an independently maintained project, not an SLA:
   `vendor/README.md` / `vendor/sbom.cdx.json`); no system
   `libsqlite3` is linked
 - Dependencies: none (`deps: []`)
-- External services / data leaving the machine: none — it talks to a local SQLite database file the caller names;
-  no network service is contacted
+- External services / data leaving the machine: the SQLite driver
+  talks only to a local database file the caller names. The
+  PostgreSQL wire client (`postgres.blood`) contacts exactly the
+  host/port in the caller's `PgConfig`, and only when the caller
+  provides `std.sys.Net`/`std.sys.Dns`/`std.sys.Random` and grants
+  `[.Net, .Random]`; the library root itself stays `caps: []`.
+  **It has no TLS**: credentials and data cross the network in
+  plaintext (SCRAM/MD5 protect the password itself, not the
+  session), and cleartext password auth is refused unless the
+  caller explicitly opts in. Use a trusted network or a tunnel.
 
-Values reach SQLite as bound parameters; identifiers (tables,
+Values reach SQLite and PostgreSQL as bound parameters (PostgreSQL
+parameters travel in Bind, never spliced into the Parse SQL); identifiers (tables,
 columns, sort keys) must come from the caller's own schema/allowlist,
 never from untrusted input spliced into SQL. A database file is
 untrusted input: open only files whose provenance the caller accepts,

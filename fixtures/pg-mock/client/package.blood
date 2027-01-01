@@ -1,0 +1,11 @@
+/// Mock-server client for the PostgreSQL wire driver; not part of
+/// the library. Driven by ../run.sh against ../mock_pg.py.
+Package {
+    name: "pg_mock_client"
+    version: "0.1.0"
+    entry: "pg_mock_client.main"
+    caps: [.Stdio, .Net, .Random, .Env]
+    deps: [
+        Dep { name: "bloodstack_orm", source: .Path { path: "../../.." }, caps: [.Net, .Random], allow_ffi: true }
+    ]
+}

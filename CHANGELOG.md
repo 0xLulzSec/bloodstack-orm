@@ -5,6 +5,21 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
+- Added: PostgreSQL wire-protocol client (`postgres.blood`, pure
+  Blood, no libpq/FFI): StartupMessage; cleartext (opt-in only),
+  MD5 and SCRAM-SHA-256 authentication with server-signature
+  verification; simple Query (multiple result sets) and extended
+  Parse/Bind/Describe/Execute/Sync with out-of-band bound
+  parameters; RowDescription/DataRow decoding for common types
+  (uuid/json/date/timestamp/numeric as exact text);
+  ErrorResponse resync to ReadyForQuery; fail-closed framing with
+  a configurable message-size cap checked before the body is read;
+  `pg_cancel()`. No TLS, COPY, LISTEN/NOTIFY delivery, named
+  prepared statements, pipelining or socket timeouts (documented
+  in README). Tests: `postgres_tests.blood` codec/SCRAM/framing
+  unit tests plus `fixtures/pg-mock/run.sh`, a live mock-server
+  suite (trust/cleartext/MD5/SCRAM/evil framing) over loopback TCP.
+
 - Audit fixes (hardening/qc-pass): `Model.destroy` requires a
   persisted record and `delete_query`/`destroy` refuse a primary
   key changed after loading (dirty PK deleted the wrong row);

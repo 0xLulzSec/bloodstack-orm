@@ -133,5 +133,12 @@ expect_rc 0 "clean consumer blood run (rerun)" run_consumer
 diff -u "$TMP/expected-consumer.txt" "$TMP/out.txt" \
   || { echo "SMOKE FAIL: consumer rerun not idempotent"; fails=$((fails+1)); }
 
+# PostgreSQL wire client against the Python mock server (real TCP
+# on loopback): trust/cleartext/cleartext-refused/MD5/SCRAM plus
+# adversarial framing modes. The mock asserts server-side.
+run_pg_mock() { BLOOD_BIN="$BLOOD_BIN" timeout 900 bash fixtures/pg-mock/run.sh; }
+expect_rc 0 "postgres mock wire test" run_pg_mock
+cat "$TMP/out.txt"
+
 echo "orm smoke: $fails failure(s)"
 [ "$fails" -eq 0 ]

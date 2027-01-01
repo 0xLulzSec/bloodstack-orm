@@ -1,0 +1,112 @@
+namespace pg_mock_client
+
+// Client half of the mock PostgreSQL wire test. Usage:
+//   blood run -- MODE PORT
+// Modes mirror mock_pg.py. Prints PASS/FAIL lines; run.sh checks
+// them together with the mock's own MOCK-OK assertions.
+
+fn out(s: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out("${s}\n")
+}
+
+pub fn pg_mock_client.main() needs { std.sys.Stdio, std.sys.Env } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 2 {
+            out("FAIL usage: MODE PORT")
+            return
+        }
+        let mode = args[0].clone()
+        let port_opt: Option<u64> = try std.num.parse_u64(args[1])
+        let port = match port_opt {
+            .Some(v) => v,
+            .None => {
+                out("FAIL bad port")
+                return
+            },
+        }
+        let cfg = bloodstack_orm.PgConfig.new(
+            "127.0.0.1", "alice", "wonderland", "appdb")
+        cfg.port = port.to_u16()
+        if mode == "cleartext" {
+            cfg.allow_cleartext_password = true
+        }
+        let conn = match bloodstack_orm.PgConnection.connect(cfg) {
+            .Ok(c) => move c,
+            .Err(m) => {
+                if mode == "cleartext-refused" && m.contains("cleartext") {
+                    out("PASS cleartext refused by default")
+                } else {
+                    out("FAIL connect: ${m}")
+                }
+                return
+            },
+        }
+        if mode == "cleartext-refused" {
+            out("FAIL cleartext was accepted without opt-in")
+            bloodstack_orm.PgConnection.close(move conn)
+            return
+        }
+        let version = conn.parameter("server_version") ?? "?"
+        out("connected mode=${mode} server_version=${version} pid=${conn.backend_pid()} tx=${conn.tx_status()}")
+
+        if mode == "evil-length" || mode == "evil-small"
+            || mode == "evil-truncate" {
+            match conn.simple_query("SELECT 1") {
+                .Ok(_) => out("FAIL evil framing was accepted"),
+                .Err(m) => out("PASS evil framing rejected: ${m}"),
+            }
+            match conn.simple_query("SELECT 1") {
+                .Ok(_) => out("FAIL broken connection reused"),
+                .Err(m) => out("PASS broken connection stays broken: ${m}"),
+            }
+            bloodstack_orm.PgConnection.close(move conn)
+            return
+        }
+
+        // Simple query, typed row decode.
+        match conn.simple_query("SELECT id, name, active, score FROM users") {
+            .Err(m) => out("FAIL simple_query: ${m}"),
+            .Ok(results) => {
+                let r = results[0].clone()
+                let row = r.rows[0].clone()
+                out("simple tag=${r.command_tag} rows=${r.rows.len()} id=${row.int("id") ?? -1} name=${row.text("name") ?? "?"} active=${row.boolean("active") ?? false} score=${row.float("score") ?? 0.0}")
+            },
+        }
+        // Multi-statement simple query: two result sets.
+        match conn.simple_query("SELECT 1; SELECT 2") {
+            .Err(m) => out("FAIL multi simple_query: ${m}"),
+            .Ok(results) => out("multi results=${results.len()}"),
+        }
+        // Extended protocol: injection payload bound as $1.
+        let params = Vec.new<bloodstack_orm.Value>()
+        params.push(bloodstack_orm.text("x'; DROP TABLE users; --"))
+        params.push(bloodstack_orm.int(42))
+        match conn.query_params(
+            "SELECT name, id FROM users WHERE name = $1 AND id = $2", params) {
+            .Err(m) => out("FAIL query_params: ${m}"),
+            .Ok(r) => {
+                let row = r.rows[0].clone()
+                out("extended tag=${r.command_tag} name=${row.text("name") ?? "?"} id=${row.int("id") ?? -1}")
+            },
+        }
+        // Server error, then prove the stream resynchronised.
+        let nope_params = Vec.new<bloodstack_orm.Value>()
+        nope_params.push(bloodstack_orm.int(1))
+        match conn.query_params("SELECT * FROM nope WHERE id = $1",
+            nope_params) {
+            .Ok(_) => out("FAIL missing-table query succeeded"),
+            .Err(m) => out("error-resync first: ${m}"),
+        }
+        let params2 = Vec.new<bloodstack_orm.Value>()
+        params2.push(bloodstack_orm.text("x'; DROP TABLE users; --"))
+        params2.push(bloodstack_orm.int(42))
+        match conn.query_params(
+            "SELECT name, id FROM users WHERE name = $1 AND id = $2", params2) {
+            .Err(m) => out("FAIL query after error: ${m}"),
+            .Ok(r) => out("error-resync recovered rows=${r.rows.len()}"),
+        }
+        bloodstack_orm.PgConnection.close(move conn)
+        out("PASS ${mode}")
+    }
+}

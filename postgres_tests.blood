@@ -1,0 +1,384 @@
+namespace bloodstack_orm
+
+// PostgreSQL wire codec tests: pure message builders/decoders,
+// RFC 7677 SCRAM vector, and adversarial framing. The live socket
+// path is exercised against a Python mock server in
+// fixtures/pg-mock/run.sh (auth modes, resync after ErrorResponse,
+// lying length words over a real TCP connection).
+
+fn pg_test_find(hay: Vec<u8>, needle: str) -> i64 {
+    if needle.is_empty() || hay.len() < needle.len() { return -1 }
+    let i: u64 = 0
+    loop {
+        if i + needle.len() > hay.len() { break }
+        let matched = true
+        let j: u64 = 0
+        loop {
+            if j >= needle.len() { break }
+            if hay[i + j] != needle.byte(j) { matched = false; break }
+            j = j + 1
+        }
+        if matched { return i.to_i64() }
+        i = i + 1
+    }
+    -1
+}
+
+fn pg_test_bytes(move r: Result<Vec<u8>, str>) -> Vec<u8> {
+    match r { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
+}
+
+fn pg_test_cfg() -> PgConfig {
+    PgConfig.new("127.0.0.1", "alice", "wonderland", "appdb")
+}
+
+test "pg startup message shape and defaults" {
+    let cfg = pg_test_cfg()
+    assert cfg.port == 5432
+    assert !cfg.allow_cleartext_password
+    assert cfg.max_message_bytes == 16777216
+    let msg = pg_test_bytes(pg_startup_message(cfg))
+    assert msg.len() == 88
+    assert msg[0] == 0 && msg[1] == 0 && msg[2] == 0 && msg[3] == 88
+    assert msg[4] == 0 && msg[5] == 3 && msg[6] == 0 && msg[7] == 0
+    assert pg_test_find(msg, "user") > 0
+    assert pg_test_find(msg, "alice") > 0
+    assert pg_test_find(msg, "appdb") > 0
+    assert pg_test_find(msg, "client_encoding") > 0
+    assert msg[msg.len() - 1] == 0
+}
+
+test "pg startup rejects invalid config fail-closed" {
+    let bad_user = PgConfig.new("127.0.0.1", "", "x", "db")
+    assert pg_startup_message(bad_user) is .Err(_)
+    let nul_user = PgConfig.new("127.0.0.1", "a\u{0}b", "x", "db")
+    assert pg_startup_message(nul_user) is .Err(_)
+    let small_cap = pg_test_cfg()
+    small_cap.max_message_bytes = 100
+    assert pg_startup_message(small_cap) is .Err(_)
+    let huge_cap = pg_test_cfg()
+    huge_cap.max_message_bytes = 999999999
+    assert pg_startup_message(huge_cap) is .Err(_)
+    let zero_port = pg_test_cfg()
+    zero_port.port = 0
+    assert pg_startup_message(zero_port) is .Err(_)
+}
+
+test "pg simple query message" {
+    let msg = pg_test_bytes(pg_simple_query_message("SELECT 1"))
+    assert msg[0] == 81
+    assert pg_test_find(msg, "SELECT 1") == 5
+    assert pg_simple_query_message("") is .Err(_)
+    assert pg_simple_query_message("SELECT \u{0}") is .Err(_)
+}
+
+test "pg extended binds parameters out of band" {
+    let evil = "x'; DROP TABLE users; --"
+    let params = Vec.new<Value>()
+    params.push(text(evil))
+    params.push(int(42))
+    let msg = pg_test_bytes(pg_extended_messages(
+        "SELECT * FROM users WHERE name = $1 AND id = $2", params))
+    // Parse first, then Bind, Describe, Execute, Sync.
+    assert msg[0] == 80
+    let bind_at = pg_test_find(msg, evil)
+    assert bind_at > 0
+    // The injection payload appears exactly once, after the SQL,
+    // i.e. inside Bind -- never inside the Parse SQL text.
+    let sql_at = pg_test_find(msg, "SELECT * FROM users")
+    assert sql_at > 0 && sql_at < bind_at
+    let parse_len = msg[1].to_u64() * 16777216 + msg[2].to_u64() * 65536
+        + msg[3].to_u64() * 256 + msg[4].to_u64()
+    assert bind_at.to_u64() > parse_len
+    assert pg_test_find(msg, "DROP TABLE") == bind_at + 4
+}
+
+test "pg extended rejects bad params" {
+    let nul_params = Vec.new<Value>()
+    nul_params.push(text("a\u{0}b"))
+    assert pg_extended_messages("SELECT $1", nul_params) is .Err(_)
+    let many = Vec.new<Value>()
+    let i: u64 = 0
+    loop {
+        if i > max_params() { break }
+        many.push(int(1))
+        i = i + 1
+    }
+    assert pg_extended_messages("SELECT $1", many) is .Err(_)
+    assert pg_extended_messages("", Vec.new<Value>()) is .Err(_)
+}
+
+test "pg extended float special values" {
+    let params = Vec.new<Value>()
+    params.push(float(std.f64.INFINITY))
+    params.push(float(std.f64.NAN))
+    let msg = pg_test_bytes(pg_extended_messages("SELECT $1, $2", params))
+    assert pg_test_find(msg, "Infinity") > 0
+    assert pg_test_find(msg, "NaN") > 0
+}
+
+test "pg md5 password vector" {
+    let salt = Vec.new<u8>()
+    salt.push(1)
+    salt.push(2)
+    salt.push(3)
+    salt.push(4)
+    assert pg_md5_password("alice", "wonderland", salt)
+        == "md5370dfac54ebb2bdeedf68eab452ffd72"
+}
+
+test "pg scram rfc7677 vector" {
+    let (bare, full) = pg_scram_client_first("user", "rOprNGfwEbeRWgbNEkqO")
+    assert bare == "n=user,r=rOprNGfwEbeRWgbNEkqO"
+    assert full == "n,,n=user,r=rOprNGfwEbeRWgbNEkqO"
+    let server_first = r#"r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"#
+    let outcome = pg_scram_client_final(
+        "pencil", bare, "rOprNGfwEbeRWgbNEkqO", server_first)
+    assert outcome is .Ok(_)
+    let (final_msg, expected_sig) = match outcome {
+        .Ok(v) => v,
+        .Err(_) => ("", Vec.new<u8>()),
+    }
+    assert final_msg == r#"c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="#
+    assert pg_scram_verify_server_final(expected_sig.clone(),
+        "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=")
+    assert !pg_scram_verify_server_final(expected_sig.clone(),
+        "v=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+    assert !pg_scram_verify_server_final(expected_sig, "e=invalid-proof")
+}
+
+test "pg scram adversarial server-first rejected" {
+    let (bare, _) = pg_scram_client_first("user", "clientnonce123")
+    // Server nonce does not extend ours.
+    assert pg_scram_client_final("pencil", bare, "clientnonce123",
+        "r=othernonce456,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096") is .Err(_)
+    // Server nonce equal to ours (no server contribution).
+    assert pg_scram_client_final("pencil", bare, "clientnonce123",
+        "r=clientnonce123,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096") is .Err(_)
+    // Iteration count zero and absurd (DoS).
+    assert pg_scram_client_final("pencil", bare, "clientnonce123",
+        "r=clientnonce123xyz,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=0") is .Err(_)
+    assert pg_scram_client_final("pencil", bare, "clientnonce123",
+        "r=clientnonce123xyz,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=999999999") is .Err(_)
+    // Salt not base64, missing attributes.
+    assert pg_scram_client_final("pencil", bare, "clientnonce123",
+        "r=clientnonce123xyz,s=!!!notb64!!!,i=4096") is .Err(_)
+    assert pg_scram_client_final("pencil", bare, "clientnonce123",
+        "r=clientnonce123xyz,i=4096") is .Err(_)
+    assert pg_scram_client_final("pencil", bare, "clientnonce123",
+        "s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096") is .Err(_)
+    // Mandatory extension attribute must fail closed.
+    assert pg_scram_client_final("pencil", bare, "clientnonce123",
+        "m=ext,r=clientnonce123xyz,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096") is .Err(_)
+}
+
+test "pg scram username escaping" {
+    let (bare, _) = pg_scram_client_first("a=b,c", "nonce")
+    assert bare == "n=a=3Db=2Cc,r=nonce"
+}
+
+fn pg_test_error_payload() -> Vec<u8> {
+    let body = Vec.new<u8>()
+    body.push(83)
+    pg_push_cstr(mut body, "ERROR")
+    body.push(67)
+    pg_push_cstr(mut body, "42P01")
+    body.push(77)
+    pg_push_cstr(mut body, "relation \"nope\" does not exist")
+    body.push(0)
+    body
+}
+
+test "pg error response decode" {
+    let decoded = pg_decode_error(pg_test_error_payload())
+    assert decoded is .Ok(_)
+    let text_out = match decoded { .Ok(v) => v, .Err(m) => m }
+    assert text_out.contains("42P01")
+    assert text_out.contains("does not exist")
+}
+
+test "pg error response malformed rejected" {
+    // No terminator byte.
+    let body = pg_test_error_payload()
+    let truncated = body.slice(0, body.len() - 1)
+    assert pg_decode_error(truncated) is .Err(_)
+    // Missing sqlstate/message.
+    let empty = Vec.new<u8>()
+    empty.push(0)
+    assert pg_decode_error(empty) is .Err(_)
+    // Trailing garbage after terminator.
+    let trailing = pg_test_error_payload()
+    trailing.push(65)
+    assert pg_decode_error(trailing) is .Err(_)
+}
+
+fn pg_test_row_description() -> Vec<u8> {
+    // id int8, name text, active bool, score float8, data bytea,
+    // uid uuid, amount numeric, note text (NULL in the row below)
+    let cols = Vec.new<(str, u64)>()
+    cols.push(("id", 20))
+    cols.push(("name", 25))
+    cols.push(("active", 16))
+    cols.push(("score", 701))
+    cols.push(("data", 17))
+    cols.push(("uid", 2950))
+    cols.push(("amount", 1700))
+    cols.push(("note", 25))
+    let body = Vec.new<u8>()
+    pg_push_u16be(mut body, cols.len())
+    for (name, oid) in cols {
+        pg_push_cstr(mut body, name)
+        pg_push_u32be(mut body, 0)
+        pg_push_u16be(mut body, 0)
+        pg_push_u32be(mut body, oid)
+        pg_push_u16be(mut body, 65535)
+        pg_push_i32be(mut body, -1)
+        pg_push_u16be(mut body, 0)
+    }
+    body
+}
+
+fn pg_test_data_row() -> Vec<u8> {
+    let fields = Vec.new<str>()
+    fields.push("9007199254740993")
+    fields.push("Ana")
+    fields.push("t")
+    fields.push("2.5")
+    fields.push("\\xdeadbeef")
+    fields.push("550e8400-e29b-41d4-a716-446655440000")
+    fields.push("12345.678")
+    let body = Vec.new<u8>()
+    pg_push_u16be(mut body, 8)
+    for f in fields {
+        pg_push_u32be(mut body, f.len())
+        pg_push_bytes(mut body, std.bytes.of_str(f))
+    }
+    pg_push_i32be(mut body, -1)
+    body
+}
+
+test "pg row description and data row decode types" {
+    let cols = match pg_decode_row_description(pg_test_row_description()) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<PgColumn>(),
+    }
+    assert cols.len() == 8
+    assert cols[0].name == "id" && cols[0].type_oid == 20
+    let row = match pg_decode_data_row(pg_test_data_row(), cols) {
+        .Ok(v) => v,
+        .Err(_) => Row.new(Vec.new<str>(), Vec.new<Value>()),
+    }
+    assert row.int("id") == .Some(9007199254740993)
+    assert row.text("name") == .Some("Ana")
+    assert row.boolean("active") == .Some(true)
+    assert row.float("score") == .Some(2.5)
+    assert row.text("uid") == .Some("550e8400-e29b-41d4-a716-446655440000")
+    assert row.text("amount") == .Some("12345.678")
+    assert row.get("note").is_null()
+    let blob_value = row.get("data")
+    assert blob_value.kind() == "BLOB"
+    match blob_value {
+        .Blob(bs) => {
+            assert bs.len() == 4
+            assert bs[0] == 222 && bs[1] == 173 && bs[2] == 190 && bs[3] == 239
+        },
+        _ => assert false,
+    }
+}
+
+test "pg data row adversarial rejected" {
+    let cols = match pg_decode_row_description(pg_test_row_description()) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<PgColumn>(),
+    }
+    // Field count mismatch.
+    let short = Vec.new<u8>()
+    pg_push_u16be(mut short, 1)
+    pg_push_i32be(mut short, -1)
+    assert pg_decode_data_row(short, cols.clone()) is .Err(_)
+    // Field length -2 (only -1 means NULL).
+    let bad_len = Vec.new<u8>()
+    pg_push_u16be(mut bad_len, 8)
+    pg_push_i32be(mut bad_len, -2)
+    assert pg_decode_data_row(bad_len, cols.clone()) is .Err(_)
+    // Field length beyond payload.
+    let over = Vec.new<u8>()
+    pg_push_u16be(mut over, 8)
+    pg_push_u32be(mut over, 1000000)
+    pg_push_bytes(mut over, std.bytes.of_str("ab"))
+    assert pg_decode_data_row(over, cols.clone()) is .Err(_)
+    // Trailing bytes.
+    let trailing = pg_test_data_row()
+    trailing.push(65)
+    assert pg_decode_data_row(trailing, cols.clone()) is .Err(_)
+    // Truncated RowDescription.
+    let desc = pg_test_row_description()
+    assert pg_decode_row_description(desc.slice(0, desc.len() - 3)) is .Err(_)
+    // Negative column count.
+    let neg = Vec.new<u8>()
+    pg_push_u16be(mut neg, 65535)
+    assert pg_decode_row_description(neg) is .Err(_)
+}
+
+test "pg value decode malformed rejected" {
+    let bool_col = Vec.new<PgColumn>()
+    bool_col.push(PgColumn { name: "b", type_oid: 16, format: 0 })
+    let body = Vec.new<u8>()
+    pg_push_u16be(mut body, 1)
+    pg_push_u32be(mut body, 3)
+    pg_push_bytes(mut body, std.bytes.of_str("yes"))
+    assert pg_decode_data_row(body, bool_col) is .Err(_)
+    // bytea in legacy escape format, not \x hex.
+    let bytea_col = Vec.new<PgColumn>()
+    bytea_col.push(PgColumn { name: "d", type_oid: 17, format: 0 })
+    let body2 = Vec.new<u8>()
+    pg_push_u16be(mut body2, 1)
+    pg_push_u32be(mut body2, 4)
+    pg_push_bytes(mut body2, std.bytes.of_str("\\\\001"))
+    assert pg_decode_data_row(body2, bytea_col) is .Err(_)
+    // Invalid UTF-8 in a text column.
+    let text_col = Vec.new<PgColumn>()
+    text_col.push(PgColumn { name: "t", type_oid: 25, format: 0 })
+    let body3 = Vec.new<u8>()
+    pg_push_u16be(mut body3, 1)
+    pg_push_u32be(mut body3, 2)
+    body3.push(255)
+    body3.push(254)
+    assert pg_decode_data_row(body3, text_col) is .Err(_)
+}
+
+test "pg frame check adversarial lengths" {
+    let cap: u64 = 16777216
+    // Valid frame.
+    let ok = pg_message(90, std.bytes.of_str("I"))
+    assert pg_check_frame(ok, cap) is .Ok(_)
+    // Length word smaller than itself.
+    let small = Vec.new<u8>()
+    small.push(84)
+    pg_push_u32be(mut small, 2)
+    assert pg_check_frame(small, cap) is .Err(_)
+    // Giant lying length (2 GiB - 1) over cap.
+    let giant = Vec.new<u8>()
+    giant.push(84)
+    pg_push_u32be(mut giant, 2147483647)
+    assert pg_check_frame(giant, cap) is .Err(_)
+    // Length within cap but frame truncated.
+    let truncated = Vec.new<u8>()
+    truncated.push(68)
+    pg_push_u32be(mut truncated, 100)
+    truncated.push(65)
+    assert pg_check_frame(truncated, cap) is .Err(_)
+    // Shorter than a header.
+    let tiny = Vec.new<u8>()
+    tiny.push(90)
+    tiny.push(0)
+    assert pg_check_frame(tiny, cap) is .Err(_)
+}
+
+test "pg cancel message bytes" {
+    let msg = pg_cancel_message(4242, 987654)
+    assert msg.len() == 16
+    assert msg[3] == 16
+    // 80877102 = 0x04D2162E
+    assert msg[4] == 4 && msg[5] == 210 && msg[6] == 22 && msg[7] == 46
+}
