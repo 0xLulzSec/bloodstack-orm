@@ -1,7 +1,7 @@
 /// Runnable example for bloodstack_orm; not part of the library.
 Package {
     name: "bloodstack_orm_example"
-    version: "0.3.1"
+    version: "0.3.2"
     entry: "bloodstack_orm.main"
     caps: [.Stdio, .Fs]
     deps: [
